@@ -11,8 +11,8 @@ def observed_reward_components(cfg, obs_prev: dict, act_cpu: float, act_gpu: flo
     """返回端侧可观测奖励的分项，不包含权重合成。"""
     cpu_util = float(obs_now.get("cpu_util", 0.0))
     gpu_util = float(obs_now.get("gpu_util", 0.0))
-    sat_cpu = 1.0 if cpu_util >= 0.97 else 0.0
-    sat_gpu = 1.0 if gpu_util >= 0.97 else 0.0
+    sat_cpu = 1. if cpu_util >= .98 else max(0., (cpu_util - .90) / .08)
+    sat_gpu = 1. if gpu_util >= .98 else max(0., (gpu_util - .90) / .08)
     perf = 1.0 - 0.5 * (sat_cpu + sat_gpu)
     cpu_power = float(obs_now.get("cpu_power", 0.0))
     gpu_power = float(obs_now.get("gpu_power", 0.0))

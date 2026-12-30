@@ -43,8 +43,8 @@ def export_policy(net, cfg, path: str, device: dict | None = None):
 
     device 可独立覆盖设备端在线学习超参。默认周期与样本容量和 C 端一致。
     """
-    dev = {"batch": 8, "eps": cfg.device_eps, "lr": cfg.device_lr, "target_sync": cfg.target_sync,
-           "learn": 1, "learn_every": 4, "replay_size": 64}
+    dev = {"batch": 16, "eps": cfg.device_eps, "lr": cfg.device_lr, "target_sync": cfg.target_sync,
+           "learn": 1, "learn_every": 4, "replay_size": 512}
     if device:
         dev.update(device)
     dueling = isinstance(net, DuelingMLP)

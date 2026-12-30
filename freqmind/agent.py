@@ -79,7 +79,10 @@ class DQNAgent:
         q, cache = self.q.forward(x)
         q_a = q[np.arange(len(batch)), a]
         dq = np.zeros_like(q)
-        dq[np.arange(len(batch)), a] = (q_a - y) / len(batch)  # MSE 梯度
+        error = q_a - y
+        if replacement:  # Device-style minibatches use Huber loss.
+            error = np.clip(error, -1., 1.)
+        dq[np.arange(len(batch)), a] = error / len(batch)
         grads = self.q.backward(cache, dq)
         self.q.adam_step(grads, lr=cfg.lr)
 

@@ -50,7 +50,7 @@ jobs:
         run: |
           bash freqforge/build-ai.sh
           python -m freqmind.artifacts --verify
-          python -m unittest freqmind.tests.test_artifacts freqmind.tests.test_freqmind freqmind.tests.test_tune
+          python -m unittest freqmind.tests.test_artifacts freqmind.tests.test_freqmind freqmind.tests.test_tune freqmind.tests.test_trace
           python freqforge/tests/online-training.py
           python -c "import os,ziglang; print(os.path.join(os.path.dirname(ziglang.__file__), 'zig'))" > /tmp/zig-path
           "$(cat /tmp/zig-path)" cc -O2 -I freqforge/src freqforge/tests/device-context.c -lm -o /tmp/device-context-test

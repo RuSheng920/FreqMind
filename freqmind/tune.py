@@ -55,7 +55,7 @@ def evaluate(path, scenario, seeds, *, online=None, paused=False, policy=V170, d
     actions = num_actions(ref.cpu_levels, ref.gpu_levels)
     cfg = ref
     if online is not None:
-        capacity = min(64, max(1, online.replay_size))
+        capacity = min(512, max(1, online.replay_size))
         cfg = replace(online, replay_size=capacity, batch=min(capacity, max(1, online.batch)))
     learn_every = max(4, learn_every)
     base = DQNAgent.load(cfg, FEATURE_DIM, actions, str(path))
@@ -85,7 +85,12 @@ def evaluate(path, scenario, seeds, *, online=None, paused=False, policy=V170, d
             training = online is not None and not is_paused
             x = build_features(obs, prev, ref)
             if training and rng.random() < cfg.eps_end:
-                action = int(rng.integers(actions))
+                best = agent.act(x, greedy=True)
+                ng = len(cfg.gpu_levels)
+                neighbors = [i for i in (best-ng, best+ng, best-1, best+1)
+                             if 0 <= i < actions and
+                             abs(i//ng - best//ng) + abs(i%ng - best%ng) == 1]
+                action = int(rng.choice(neighbors)) if neighbors else best
             else:
                 action = agent.act(x, greedy=True)
             action, _, _ = shield.apply(action, obs)
@@ -118,7 +123,7 @@ def release_case(job):
     cfg = replace(Config.for_policy(path), sim_episode_len=steps)
     online = None
     if mode != "paused":
-        online = replace(cfg, batch=8, replay_size=64, lr=cfg.device_lr, eps_end=cfg.device_eps)
+        online = replace(cfg, batch=16, replay_size=512, lr=cfg.device_lr, eps_end=cfg.device_eps)
     return evaluate(path, None if scenario == "random" else scenario, seeds, policy=cfg,
                     paused=mode == "paused", online=online, device_power=True)
 

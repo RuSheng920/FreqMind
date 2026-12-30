@@ -9,11 +9,11 @@ feature_names cpu_util gpu_util demand_cpu demand_gpu demand_cpu_d demand_gpu_d 
 lr 2e-06
 gamma 0.35
 eps 0.005
-batch 8
+batch 16
 target_sync 200
 learn 1
 learn_every 4
-replay_size 64
+replay_size 512
 temp_soft 80
 temp_hard 92
 soft_cpu_pct 75

@@ -178,6 +178,12 @@ class RewardAgreementTest(unittest.TestCase):
         self.assertAlmostEqual(terms["thermal"], 0.2)
         self.assertAlmostEqual(terms["switch"], (15.0 + 15.0) / 200.0)
 
+    def test_gradual_saturation(self):
+        for util, expected in ((.87, 0), (.94, .5), (.99, 1)):
+            now = dict(self.current, cpu_util=util)
+            terms = observed_reward_components(self.cfg, self.previous, 75, 50, now)
+            self.assertAlmostEqual(terms["sat_cpu"], expected)
+
     def test_reward_tracker_delegates_to_observed_definition(self):
         tracker = RewardTracker(self.cfg)
         expected = observed_reward(self.cfg, self.previous, 75, 50, self.current)
@@ -304,7 +310,7 @@ class ExportTest(unittest.TestCase):
             meta = read_policy(path)
             self.assertEqual(meta["lr"], cfg.device_lr)
             self.assertEqual(meta["eps"], cfg.device_eps)
-            self.assertEqual((meta["batch"], meta["learn_every"], meta["replay_size"]), (8, 4, 64))
+            self.assertEqual((meta["batch"], meta["learn_every"], meta["replay_size"]), (16, 4, 512))
 
     def test_dueling_export_roundtrip(self):
         cfg = Config()

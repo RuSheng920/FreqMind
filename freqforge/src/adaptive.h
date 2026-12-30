@@ -1,8 +1,8 @@
 #ifndef FREQMIND_ADAPTIVE_H
 #define FREQMIND_ADAPTIVE_H
 
-#define PROFILE_COUNT 32
-#define PROFILE_VERSION 0x46504131u
+#define PROFILE_COUNT 256
+#define PROFILE_VERSION 0x46504132u
 
 typedef struct {
     unsigned long long key;
@@ -14,6 +14,7 @@ typedef struct {
 typedef struct {
     unsigned version;
     Profile slots[PROFILE_COUNT];
+    Profile scenes[PROFILE_COUNT][SCENES];
 } Profiles;
 
 static unsigned long long app_key(const char *s) {
@@ -28,21 +29,36 @@ static unsigned long long app_key(const char *s) {
     return key;
 }
 
+static int profile_valid(const Profile *p) {
+    return p->cpu >= 0 && p->cpu <= 100 && p->gpu >= 0 && p->gpu <= 100 &&
+           p->samples >= 0 && p->samples <= 1000000 && p->cpu_count >= 0 &&
+           p->gpu_count >= 0 && p->cpu_count <= p->samples && p->gpu_count <= p->samples;
+}
+
 static void profiles_load(const char *path, Profiles *db) {
     FILE *f = fopen(path, "rb");
     if (!f) return;
-    int ok = fread(db, sizeof *db, 1, f) == 1 && db->version == PROFILE_VERSION;
+    unsigned version;
+    if (fread(&version, sizeof version, 1, f) != 1) { fclose(f); return; }
+    rewind(f);
+    if (version == PROFILE_VERSION) {
+        if (fread(db, sizeof *db, 1, f) != 1) memset(db, 0, sizeof *db);
+    } else if (version == 0x46504131u) {
+        struct { unsigned version; Profile slots[32]; } old;
+        if (fread(&old, sizeof old, 1, f) == 1) memcpy(db->slots, old.slots, sizeof old.slots);
+    }
     fclose(f);
-    if (!ok) { memset(db, 0, sizeof *db); return; }
-    for (int i = 0; i < PROFILE_COUNT; i++) {
-        Profile *p = &db->slots[i];
-        if (!(p->cpu >= 0 && p->cpu <= 100 && p->gpu >= 0 && p->gpu <= 100) ||
-            p->samples < 0 || p->samples > 1000000 || p->cpu_count < 0 ||
-            p->gpu_count < 0 || p->cpu_count > p->samples || p->gpu_count > p->samples)
-            memset(p, 0, sizeof *p);
+    for (int i = 0; i < PROFILE_COUNT; ++i) {
+        Profile *p = db->slots + i;
+        if (!profile_valid(p)) memset(p, 0, sizeof *p);
+        for (int j = 0; j < SCENES; j++) {
+            Profile *q = &db->scenes[i][j];
+            if (!p->key || q->key != p->key || !profile_valid(q)) memset(q, 0, sizeof *q);
+        }
     }
 }
 
+/* Update only the changed aggregate and scene after the initial snapshot. */
 static int profiles_save(const char *path, Profiles *db) {
     char tmp[720];
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -54,6 +70,18 @@ static int profiles_save(const char *path, Profiles *db) {
     return 0;
 }
 
+static int profile_store(const char *path, Profiles *db, Profile *p) {
+    if (db->version != PROFILE_VERSION) return profiles_save(path, db);
+    FILE *f = fopen(path, "r+b");
+    if (!f) return -1;
+    int i = (int)(p - db->slots);
+    int ok = !fseek(f, (long)((char *)p - (char *)db), SEEK_SET) &&
+             fwrite(p, sizeof *p, 1, f) == 1 &&
+             !fseek(f, (long)((char *)db->scenes[i] - (char *)db), SEEK_SET) &&
+             fwrite(db->scenes[i], sizeof db->scenes[i], 1, f) == 1;
+    return fclose(f) || !ok ? -1 : 0;
+}
+
 static Profile *profile_find(Profiles *db, unsigned long long key, int create) {
     if (!key) return NULL;
     Profile *slot = db->slots;
@@ -63,6 +91,7 @@ static Profile *profile_find(Profiles *db, unsigned long long key, int create) {
         if (!p->key || (slot->key && p->last_step < slot->last_step)) slot = p;
     }
     if (!create) return NULL;
+    memset(db->scenes[slot - db->slots], 0, sizeof db->scenes[0]);
     memset(slot, 0, sizeof *slot);
     slot->key = key;
     return slot;

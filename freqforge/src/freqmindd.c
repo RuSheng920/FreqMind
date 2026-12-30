@@ -34,7 +34,9 @@
 #define MAX_HIDDEN 128
 #define MAX_ACTIONS 64
 #define MAX_LEVELS 16
-#define MAX_REPLAY 64
+#define MAX_REPLAY 512
+#define SCENES 4
+#define ARCHIVE_PER_SCENE 1024
 #define MIN_LEARN_EVERY 4  /* 只限制在线反传频率，推理仍逐轮执行 */
 #define NPARAM 6
 #define LIVE_MAGIC 0x464D4431 /* "FMD1" */
@@ -50,7 +52,7 @@ typedef struct {
 
 static void cfg_defaults(Cfg *c) {
     c->lr = 0.000002f; c->gamma = 0.35f; c->eps = 0.005f;
-    c->batch = 8; c->target_sync = 200;
+    c->batch = 16; c->target_sync = 200;
     c->temp_soft = 80.0f; c->temp_hard = 92.0f;
     c->soft_cpu = 75; c->soft_gpu = 70;
     c->min_cpu = 25; c->min_gpu = 25; c->max_switch = 60;
@@ -86,6 +88,9 @@ typedef struct {
     double stat_total, stat_idle;
     unsigned long long app;
     int profile_samples, extra_delay, deferred;
+    int invalid_samples, scene, explorations, rollbacks, policy_diff, policy_checks;
+    float active_lr, active_eps, td_mae, reward_ema, weight_drift;
+    char train_reason[24];
 } State;
 
 typedef struct {
@@ -109,7 +114,7 @@ typedef struct {
     char live[700];
     char replay[700];
     char statef[700];
-    char profiles[700];
+    char profiles[700], stable[700];
 } Paths;
 
 static void paths_init(Paths *p, const char *root) {
@@ -119,6 +124,7 @@ static void paths_init(Paths *p, const char *root) {
     snprintf(p->live, sizeof p->live, "%s/live.bin", p->state_dir);
     snprintf(p->replay, sizeof p->replay, "%s/replay.bin", p->state_dir);
     snprintf(p->statef, sizeof p->statef, "%s/state.txt", p->state_dir);
+    snprintf(p->stable, sizeof p->stable, "%s/stable.bin", p->state_dir);
     snprintf(p->profiles, sizeof p->profiles, "%s/profiles.bin", p->state_dir);
 }
 
@@ -254,6 +260,11 @@ static int parse_policy(const char *path, const char *live, Net *net, Net *targe
                     have_target = 1;
                     break;
                 }
+                /* load_live can reject a snapshot after reading its moments. */
+                for (int k = 0; k < NPARAM; ++k) {
+                    memset(net->m[k], 0, net->n[k] * sizeof(float));
+                    memset(net->v[k], 0, net->n[k] * sizeof(float));
+                }
             }
             int cnt = 0;
             if (fscanf(f, "%d", &cnt) != 1) { fclose(f); return -2; }
@@ -318,6 +329,12 @@ static int load_live(const char *path, Net *net, Net *target) {
     for (int k = 0; k < NPARAM; k++) if (fread(target->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
     for (int k = 0; k < NPARAM; k++) if (fread(net->m[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
     for (int k = 0; k < NPARAM; k++) if (fread(net->v[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    if (hdr[5] < 0 || hdr[5] > 1000000000) { fclose(f); return -1; }
+    for (int k = 0; k < NPARAM; k++) for (int i = 0; i < net->n[k]; ++i)
+        if (!(fabsf(net->w[k][i]) <= 100 && fabsf(target->w[k][i]) <= 100 &&
+              fabsf(net->m[k][i]) <= 100 && net->v[k][i] >= 0 && net->v[k][i] <= 10000)) {
+            fclose(f); return -1;
+        }
     net->adam_t = hdr[5];
     fclose(f);
     return 0;
@@ -361,7 +378,7 @@ static void backprop_sample(const Net *net, const float *x, int a, float y, int 
     float h[MAX_HIDDEN], q[MAX_ACTIONS], da[MAX_ACTIONS], dz[MAX_HIDDEN] = {0};
     const float *Wv = net->w[2], *Wa = net->w[4];
     forward_hidden(net, x, h, q);
-    float gq = (q[a] - y) / (float)B;
+    float gq = fmaxf(-1.f, fminf(1.f, q[a] - y)) / (float)B; /* Huber */
     if (net->dueling) {
         g[3][0] += gq;
         /* 每个动作的梯度只算一次。ReLU 未激活时对应的整行梯度为零。 */
@@ -547,11 +564,13 @@ static float read_temp_zone(const char *want) {
         char type[128] = {0};
         if (!fgets(type, sizeof type, f)) { fclose(f); continue; }
         fclose(f);
+        for (char *c = type; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 'a' - 'A';
         if (!strstr(type, want)) continue;
         snprintf(p, sizeof p, "/sys/class/thermal/%s/temp", e->d_name);
         long v;
         if (read_long_file(p, &v) != 0) continue;
         float t = v > 1000 ? (float)v / 1000.0f : (float)v;
+        if (!(t > 0 && t <= 200)) continue;
         found = t;
         break;
     }
@@ -593,6 +612,23 @@ static float read_gpu_util(void) {
         fclose(f);
         if (ok && total > 0 && busy >= 0 && busy <= total) return clip01((float)busy / (float)total);
     }
+    /* Some Mali kernels expose a percentage in the GPU devfreq load node. */
+    DIR *dir = opendir("/sys/class/devfreq");
+    if (dir) {
+        struct dirent *e;
+        while ((e = readdir(dir))) {
+            if (!strstr(e->d_name, "gpu") && !strstr(e->d_name, "mali")) continue;
+            char path[320], line[80], *end;
+            snprintf(path, sizeof path, "/sys/class/devfreq/%s/load", e->d_name);
+            if (!dc_scalar("", path, line, sizeof line)) continue;
+            long pct = strtol(line, &end, 10);
+            if (end != line && pct >= 0 && pct <= 100 && (*end == '%' || !*end)) {
+                closedir(dir);
+                return pct / 100.f;
+            }
+        }
+        closedir(dir);
+    }
     return -1.0f;
 }
 
@@ -622,6 +658,26 @@ static float est_power_gpu(float cap, float util) {
 }
 
 static void sample_obs(State *st, Obs *o) {
+#ifdef FREQMIND_TEST_OBS
+    /* Compiled only into the host integration-test executable. */
+    const char *fixture = getenv("FM_TEST_OBS");
+    if (fixture) {
+        int cpu, gpu, temp;
+        if (sscanf(fixture, "%d,%d,%d", &cpu, &gpu, &temp) != 3) exit(4);
+        memset(o, 0, sizeof *o);
+        o->cpu_valid = cpu >= 0 && cpu <= 100;
+        o->gpu_valid = gpu >= 0 && gpu <= 100;
+        o->cpu_temp_valid = o->gpu_temp_valid = temp >= 0 && temp <= 200;
+        o->cpu_util = o->cpu_valid ? cpu * .01f : 0;
+        o->gpu_util = o->gpu_valid ? gpu * .01f : 0;
+        o->cpu_temp = o->gpu_temp = o->cpu_temp_valid ? temp : 45;
+        o->prev_cpu_pct = st->prev_cpu; o->prev_gpu_pct = st->prev_gpu;
+        o->cpu_freq_ratio = st->prev_cpu * .01f; o->gpu_freq_ratio = st->prev_gpu * .01f;
+        o->cpu_power = est_power_cpu(o->cpu_freq_ratio, o->cpu_util);
+        o->gpu_power = est_power_gpu(o->gpu_freq_ratio, o->gpu_util);
+        return;
+    }
+#endif
     double total = 0.0, idle = 0.0;
     FILE *f = fopen("/proc/stat", "r");
     if (f) {
@@ -648,10 +704,10 @@ static void sample_obs(State *st, Obs *o) {
     float ct = read_temp_zone("soc");
     if (ct < 0) ct = read_temp_zone("cpu");
     o->cpu_temp_valid = ct >= 0 && ct <= 200;
-    if (ct < 0) ct = 45.0f;
+    if (!o->cpu_temp_valid) ct = 45.0f;
     float gt = read_temp_zone("gpu");
     o->gpu_temp_valid = gt >= 0 && gt <= 200;
-    if (gt < 0) gt = ct;
+    if (!o->gpu_temp_valid) gt = ct;
     o->cpu_temp = ct;
     o->gpu_temp = gt;
     o->cpu_freq_ratio = read_cpu_freq_ratio();
@@ -672,6 +728,8 @@ static void sample_obs(State *st, Obs *o) {
 static void state_defaults(State *st) {
     memset(st, 0, sizeof *st);
     st->prev_cpu = 100; st->prev_gpu = 100;
+    st->scene = -1;
+    strcpy(st->train_reason, "session");
 }
 
 static int state_save(const char *path, const State *st) {
@@ -691,6 +749,18 @@ static int state_save(const char *path, const State *st) {
     fprintf(f, "\ntrain_samples %d\n", st->train_samples);
     fprintf(f, "app %llu\nprofile_samples %d\nextra_delay %d\ndeferred %d\n",
             st->app, st->profile_samples, st->extra_delay, st->deferred);
+    fprintf(f, "invalid_samples %d\n", st->invalid_samples);
+    fprintf(f, "scene %d\n", st->scene);
+    fprintf(f, "explorations %d\n", st->explorations);
+    fprintf(f, "rollbacks %d\n", st->rollbacks);
+    fprintf(f, "policy_diff %d\n", st->policy_diff);
+    fprintf(f, "policy_checks %d\n", st->policy_checks);
+    fprintf(f, "active_lr %.9g\n", st->active_lr);
+    fprintf(f, "active_eps %.9g\n", st->active_eps);
+    fprintf(f, "td_mae %.9g\n", st->td_mae);
+    fprintf(f, "reward_ema %.9g\n", st->reward_ema);
+    fprintf(f, "weight_drift %.9g\n", st->weight_drift);
+    fprintf(f, "train_reason %s\n", st->train_reason);
     if (fclose(f)) return -1;
     return replace_file(tmp, path);
 }
@@ -720,6 +790,18 @@ static int state_load(const char *path, State *st) {
         else if (!strcmp(key, "p_util_g")) fscanf(f, "%f", &st->p_util_g);
         else if (!strcmp(key, "stat_total")) fscanf(f, "%lf", &st->stat_total);
         else if (!strcmp(key, "stat_idle")) fscanf(f, "%lf", &st->stat_idle);
+        else if (!strcmp(key, "invalid_samples")) fscanf(f, "%d", &st->invalid_samples);
+        else if (!strcmp(key, "scene")) fscanf(f, "%d", &st->scene);
+        else if (!strcmp(key, "explorations")) fscanf(f, "%d", &st->explorations);
+        else if (!strcmp(key, "rollbacks")) fscanf(f, "%d", &st->rollbacks);
+        else if (!strcmp(key, "policy_diff")) fscanf(f, "%d", &st->policy_diff);
+        else if (!strcmp(key, "policy_checks")) fscanf(f, "%d", &st->policy_checks);
+        else if (!strcmp(key, "active_lr")) fscanf(f, "%f", &st->active_lr);
+        else if (!strcmp(key, "active_eps")) fscanf(f, "%f", &st->active_eps);
+        else if (!strcmp(key, "td_mae")) fscanf(f, "%f", &st->td_mae);
+        else if (!strcmp(key, "reward_ema")) fscanf(f, "%f", &st->reward_ema);
+        else if (!strcmp(key, "weight_drift")) fscanf(f, "%f", &st->weight_drift);
+        else if (!strcmp(key, "train_reason")) fscanf(f, "%23s", st->train_reason);
         else if (!strcmp(key, "last_x")) {
             for (int i = 0; i < FEAT_DIM; i++) fscanf(f, "%f", &st->last_x[i]);
         } else break;
@@ -735,26 +817,6 @@ static void replay_init(Replay *rep, int capacity) {
     if (capacity < 1) capacity = 1;
     if (capacity > MAX_REPLAY) capacity = MAX_REPLAY;
     rep->capacity = capacity;
-}
-
-static int replay_load(const char *path, Replay *rep, int capacity, int actions) {
-    replay_init(rep, capacity);
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    int n;
-    if (fread(&n, sizeof n, 1, f) != 1 || n < 0 || n > MAX_REPLAY) { fclose(f); return 0; }
-    int skip = n > rep->capacity ? n - rep->capacity : 0;
-    n -= skip;
-    if ((skip && fseek(f, (long)(skip * sizeof(Trans)), SEEK_CUR) != 0) ||
-        fread(rep->items, sizeof(Trans), (size_t)n, f) != (size_t)n) {
-        fclose(f);
-        return 0;
-    }
-    fclose(f);
-    for (int i = 0; i < n; i++)
-        if (rep->items[i].a < 0 || rep->items[i].a >= actions) return 0;
-    rep->count = n;
-    return n;
 }
 
 static void replay_append(Replay *rep, const Trans *item) {
@@ -773,29 +835,17 @@ static const Trans *replay_at(const Replay *rep, int index) {
     return &rep->items[(rep->head + index) % rep->capacity];
 }
 
-static int replay_save(const char *path, const Replay *rep) {
-    char tmp[700];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return -1;
-    size_t first = (size_t)(rep->count - rep->head);
-    size_t second = (size_t)rep->head;
-    int ok = fwrite(&rep->count, sizeof rep->count, 1, f) == 1 &&
-             fwrite(rep->items + rep->head, sizeof(Trans), first, f) == first &&
-             (!second || fwrite(rep->items, sizeof(Trans), second, f) == second);
-    if (fclose(f) != 0 || !ok || replace_file(tmp, path) != 0) {
-        remove(tmp);
-        return -1;
-    }
-    return 0;
-}
+#include <stddef.h>
+#include "experience.h"
 
 /* ---------------- 奖励（与 runtime.py RewardTracker 一致） ---------------- */
 
 static float reward_of(const Cfg *cfg, const State *st, const Obs *now) {
     float cu = clip01(now->cpu_util), gu = clip01(now->gpu_util);
-    float sat_c = cu >= 0.97f ? 1.0f : 0.0f;
-    float sat_g = gu >= 0.97f ? 1.0f : 0.0f;
+    /* Smooth the saturation penalty so small sensor noise near 97% cannot
+     * flip the entire performance term. This remains a proxy for latency. */
+    float sat_c = cu >= .98f ? 1.f : clip01((cu - .90f) / .08f);
+    float sat_g = gu >= .98f ? 1.f : clip01((gu - .90f) / .08f);
     float perf = 1.0f - 0.5f * (sat_c + sat_g);
     float energy = 0.5f * (now->cpu_power / 65.0f + now->gpu_power / 115.0f);
     float temp = now->cpu_temp > now->gpu_temp ? now->cpu_temp : now->gpu_temp;
@@ -820,13 +870,8 @@ static void learn_once(Net *net, Net *target, Cfg *cfg, const Replay *rep) {
     }
     memset(scratch, 0, used * sizeof(float));
     for (int b = 0; b < B; b++) {
-        const Trans *t = replay_at(rep, (int)(rand() % rep->count));
-        float q2o[MAX_ACTIONS], q2t[MAX_ACTIONS];
-        net_forward(net, t->x2, q2o);
-        int a2 = 0;
-        for (int a = 1; a < net->n_actions; a++) if (q2o[a] > q2o[a2]) a2 = a;
-        net_forward(target, t->x2, q2t);
-        float y = t->r + cfg->gamma * q2t[a2] * (1.0f - (float)t->done);
+        const Trans *t = replay_at(rep, rep->count == B ? b : rand() % rep->count);
+        float y = td_target(net, target, cfg, t);
         backprop_sample(net, t->x, t->a, y, B, g);
     }
     net_adam(net, cfg, g);
@@ -856,12 +901,24 @@ static int learn_if_due(Net *net, Net *target, Cfg *cfg, State *st, const Replay
     return 1;
 }
 
-static int choose_action(const Net *net, const Cfg *cfg, const float *x) {
-    if (cfg->eps > 0.0f && (float)rand() / (float)RAND_MAX < cfg->eps) return rand() % net->n_actions;
+static int greedy_action(const Net *net, const float *x) {
     float q[MAX_ACTIONS];
     net_forward(net, x, q);
     int best = 0;
     for (int a = 1; a < net->n_actions; a++) if (q[a] > q[best]) best = a;
+    return best;
+}
+
+static int choose_action(const Net *net, const Cfg *cfg, const float *x) {
+    int best = greedy_action(net, x);
+    if (cfg->eps > 0 && (float)rand() / (float)RAND_MAX < cfg->eps) {
+        int n = 0, adj[4], ng = net->n_gpu;
+        if (best >= ng) adj[n++] = best - ng;
+        if (best + ng < net->n_actions) adj[n++] = best + ng;
+        if (best % ng) adj[n++] = best - 1;
+        if (best % ng + 1 < ng) adj[n++] = best + 1;
+        if (n) return adj[rand() % n];
+    }
     return best;
 }
 
@@ -948,6 +1005,8 @@ static int run_selftest(const Paths *p, int n) {
 
 #include "adaptive.h"
 
+#include "online.h"
+
 static int cmd_step(const Paths *p) {
     if (access(p->state_dir, F_OK) != 0) mkdir_p(p->state_dir);
     Net net, target;
@@ -956,48 +1015,87 @@ static int cmd_step(const Paths *p) {
     if (rc != 0) { fprintf(stderr, "freqmindd: load policy failed rc=%d\n", rc); return 2; }
     State st; state_defaults(&st);
     state_load(p->statef, &st);
+    int recovered = 0;
+    if (!net.adam_t && !access(p->live, F_OK)) {
+        if (!restore_checked(p, &net, &target, &st)) return 3;
+        recovered = 1;
+    }
     const char *package = getenv("FREQFORGE_APP");
     unsigned long long app = app_key(package);
-    int switched = getenv("FREQFORGE_NEW_SESSION") != NULL || st.app != app;
+    int switched = recovered || getenv("FREQFORGE_NEW_SESSION") != NULL || st.app != app;
     if (switched) st.have_last = 0;
     st.app = app;
 
     Obs obs;
     sample_obs(&st, &obs);
     DeviceContext ctx = device_context_read("");
-    st.deferred = context_busy(ctx);
-    Profiles profiles = {0};
-    Profile *profile = NULL;
-    if (app) {
-        profiles_load(p->profiles, &profiles);
-        profile = profile_find(&profiles, app, 0);
+#ifdef FREQMIND_TEST_OBS
+    if (getenv("FM_TEST_OBS")) {
+        ctx = (DeviceContext){80, 300, 0, 0, 0, 0};
+        if (getenv("FM_TEST_BUSY")) ctx.io_pressure = 25;
     }
+#endif
+    st.deferred = context_busy(ctx);
+    int valid = obs.cpu_valid && obs.gpu_valid && obs.cpu_temp_valid;
+    st.scene = valid ? workload(obs.cpu_util * obs.prev_cpu_pct / 100.f,
+                                obs.gpu_util * obs.prev_gpu_pct / 100.f) : -1;
+    Profiles profiles = {0};
+    Profile *aggregate = NULL, *profile = NULL;
+    if (app && valid) {
+        profiles_load(p->profiles, &profiles);
+        aggregate = profile_find(&profiles, app, 0);
+        if (aggregate) profile = &profiles.scenes[aggregate - profiles.slots][st.scene];
+    }
+    const char *training = getenv("FREQFORGE_TRAIN");
+    const char *reason = NULL;
+    if (!cfg.learn || (training && !strcmp(training, "0"))) reason = "off";
+    else if (package && !app) reason = "app";
+    else if (recovered) reason = "rollback";
+    else if (st.deferred) reason = "context";
+    else if (st.cooldown || fmaxf(obs.cpu_temp, obs.gpu_temp) >= cfg.temp_soft) reason = "thermal";
+    else if (!valid) { reason = "telemetry"; st.invalid_samples++; }
+    if (reason) st.have_last = 0;
+    cfg.learn = !reason;
+    strcpy(st.train_reason, reason ? reason : st.have_last ? "active" : "session");
+    schedule_rates(&cfg, &st, profile, &obs, ctx);
     float x[FEAT_DIM];
     build_features(&st, &obs, x);
 
-    Replay rep;
-    replay_init(&rep, cfg.replay_size);
-    const char *training = getenv("FREQFORGE_TRAIN");
-    if ((training && !strcmp(training, "0")) || (package && !app) || st.deferred) {
-        cfg.learn = 0;
-        cfg.eps = 0;
-    }
+    Replay batch;
+    int due = 0;
     if (cfg.learn && st.have_last && st.last_action >= 0 && st.last_action < net.n_actions) {
-        replay_load(p->replay, &rep, cfg.replay_size, net.n_actions);
-        float r = reward_of(&cfg, &st, &obs);
-        Trans item;
+        Trans item = {.a = st.last_action, .r = reward_of(&cfg, &st, &obs)};
         memcpy(item.x, st.last_x, sizeof x);
         memcpy(item.x2, x, sizeof x);
-        item.a = st.last_action; item.r = r; item.done = 0;
-        replay_append(&rep, &item);
-        if (app && (obs.cpu_valid || obs.gpu_valid)) {
-            profile = profile_find(&profiles, app, 1);
-            profile_update(profile, &obs, st.steps);
-            if (profiles_save(p->profiles, &profiles) != 0) return 3;
+        if (!usable(&item, net.n_actions)) {
+            st.invalid_samples++;
+            st.have_last = cfg.learn = 0;
+            cfg.eps = st.active_eps = st.active_lr = 0;
+            strcpy(st.train_reason, "telemetry");
+            build_features(&st, &obs, x);
+        } else {
+            due = collect_batch(p, &net, &target, &cfg, &st, &item, &batch);
+            if (due < 0) return 3;
+            if (app) {
+                aggregate = profile_find(&profiles, app, 1);
+                profile = &profiles.scenes[aggregate - profiles.slots][st.scene];
+                profile->key = app;
+                profile_update(aggregate, &obs, st.steps);
+                profile_update(profile, &obs, st.steps);
+                if (profile_store(p->profiles, &profiles, aggregate) != 0) return 3;
+            }
         }
     }
-
     int idx = choose_action(&net, &cfg, x);
+    /* A missing utilization sample must not look like an idle device.
+     * Hold the affected axis before applying the normal thermal shield. */
+    if (!obs.cpu_valid || !obs.gpu_valid) {
+        int c, g;
+        decode_action(&net, idx, &c, &g);
+        idx = encode_action(&net, obs.cpu_valid ? c : st.prev_cpu,
+                            obs.gpu_valid ? g : st.prev_gpu);
+    }
+    if (cfg.eps && idx != greedy_action(&net, x)) st.explorations++;
     int oidx, oc, og;
     int cap_before_c = st.prev_cpu, cap_before_g = st.prev_gpu;
     st.profile_samples = profile ? profile->samples : 0;
@@ -1012,11 +1110,7 @@ static int cmd_step(const Paths *p) {
     st.prev_cpu = oc; st.prev_gpu = og;
     st.steps++;
 
-    if (rep.count > 0) {
-        if (learn_if_due(&net, &target, &cfg, &st, &rep) && save_live(p->live, &net, &target) != 0)
-            return 3;
-        if (replay_save(p->replay, &rep) != 0) return 3;
-    }
+    if (due && !checked_update(p, &net, &target, &cfg, &st, &batch, x)) return 3;
     if (state_save(p->statef, &st) != 0) return 3;
 
     const char *hints = getenv("FREQFORGE_HINTS");
@@ -1040,6 +1134,14 @@ static int cmd_step(const Paths *p) {
                    ctx.mem_pressure, ctx.io_pressure, ctx.cpu_pressure,
                    raw_cpu, raw_gpu, !!cfg.learn, st.train_samples, net.adam_t,
                    st.profile_samples, st.deferred, st.hot_streak, st.cooldown);
+            printf(" scene=%d invalid_samples=%d explorations=%d rollbacks=%d lr_nano=%d eps_ppm=%d"
+                   " td_milli=%d reward_milli=%d prev_cpu_pct=%d prev_gpu_pct=%d"
+                   " cpu_ratio_pct=%d gpu_ratio_pct=%d",
+                   st.scene, st.invalid_samples, st.explorations, st.rollbacks,
+                   (int)lroundf(st.active_lr * 1e9f), (int)lroundf(st.active_eps * 1e6f),
+                   (int)lroundf(st.td_mae * 1000), (int)lroundf(st.reward_ema * 1000),
+                   obs.prev_cpu_pct, obs.prev_gpu_pct,
+                   (int)lroundf(obs.cpu_freq_ratio * 100), (int)lroundf(obs.gpu_freq_ratio * 100));
         }
     }
     putchar('\n');
@@ -1054,8 +1156,7 @@ static int cmd_status(const Paths *p) {
     if (rc != 0) { fprintf(stderr, "freqmindd: load policy failed rc=%d\n", rc); return 2; }
     State st; state_defaults(&st);
     state_load(p->statef, &st);
-    Replay rep;
-    int rn = replay_load(p->replay, &rep, cfg.replay_size, net.n_actions);
+    int rn = online_status(p, &st, &cfg);
     printf("batch=%d\nreplay_capacity=%d\nlearn_every=%d\n", cfg.batch, cfg.replay_size, cfg.learn_every);
     printf("profile_samples=%d\nextra_delay=%d\ncontext_deferred=%d\n",
            st.profile_samples, st.extra_delay, st.deferred);
@@ -1087,7 +1188,7 @@ static int cmd_q(const Paths *p, int n, char **vals) {
 
 static int cmd_reset(const Paths *p) {
     remove(p->live); remove(p->replay); remove(p->statef);
-    remove(p->profiles);
+    remove(p->profiles); remove(p->stable);
     printf("OK\n");
     return 0;
 }

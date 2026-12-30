@@ -22,10 +22,14 @@ class OnlineTraining(unittest.TestCase):
         self.live = self.state / "live.bin"
         self.replay = self.state / "replay.bin"
 
-    def command(self, action, train=True, new_session=False, app=None, hints=False, debug=None):
+    def command(self, action, train=True, new_session=False, app=None, hints=False, debug=None, obs="45,35,48", busy=False):
         env = dict(os.environ, FREQFORGE_MODDIR=str(self.root), FREQFORGE_TRAIN=str(int(train)))
         for key in ("FREQFORGE_NEW_SESSION", "FREQFORGE_APP", "FREQFORGE_HINTS", "FREQFORGE_DEBUG"):
             env.pop(key, None)
+        env["FM_TEST_OBS"] = obs
+        env.pop("FM_TEST_BUSY", None)
+        if busy:
+            env["FM_TEST_BUSY"] = "1"
         if new_session:
             env["FREQFORGE_NEW_SESSION"] = "1"
         if app is not None:
@@ -42,30 +46,30 @@ class OnlineTraining(unittest.TestCase):
                          [steps, samples, updates, 4])
 
     def test_cadence_and_pause(self):
-        for _ in range(8):
+        for _ in range(16):
             self.command("step")
-        self.status(8, 7, 0)
+        self.status(16, 15, 0)
         self.assertFalse(self.live.exists())
         self.command("step")
-        self.status(9, 8, 1)
+        self.status(17, 16, 1)
         files = (self.live, self.replay)
         before = [(f.stat().st_mtime_ns, f.read_bytes()) for f in files]
         for _ in range(5):
             caps = self.command("step", train=False).split()
             self.assertEqual(len(caps), 2)
             self.assertTrue(all(1 <= int(v) <= 100 for v in caps))
-        self.status(14, 8, 1)
+        self.status(22, 16, 1)
         self.assertEqual(before, [(f.stat().st_mtime_ns, f.read_bytes()) for f in files])
         self.command("step")
-        self.status(15, 8, 1)
+        self.status(23, 16, 1)
         for _ in range(3):
             self.command("step")
-        self.status(18, 11, 1)
+        self.status(26, 19, 1)
         self.assertEqual(self.live.stat().st_mtime_ns, before[0][0])
         self.command("step", new_session=True)
-        self.status(19, 11, 1)
+        self.status(27, 19, 1)
         self.command("step")
-        self.status(20, 12, 2)
+        self.status(28, 20, 2)
         self.assertNotEqual(self.live.read_bytes(), before[0][1])
 
     def test_app_boundaries_and_pause(self):
@@ -111,12 +115,14 @@ class OnlineTraining(unittest.TestCase):
         self.assertEqual(len(self.command("step", app=app, debug="1").split()), 2)
         for flag in ("0", "true", "10"):
             self.assertEqual(len(self.command("step", app=app, hints=True, debug=flag).split()), 3)
-        for _ in range(4):
+        for _ in range(12):
             self.command("step", app=app)
         keys = set("cpu_util_pct gpu_util_pct cpu_temp_decic gpu_temp_decic battery_pct "
                    "battery_temp_decic charging mem_pressure io_pressure cpu_pressure raw_cpu "
                    "raw_gpu train train_samples adam_t profile_samples context_deferred "
                    "hot_streak cooldown".split())
+        keys.update("scene invalid_samples explorations rollbacks lr_nano eps_ppm td_milli reward_milli "
+                    "prev_cpu_pct prev_gpu_pct cpu_ratio_pct gpu_ratio_pct".split())
         for train in (True, False):
             result = self.command("step", app=app, hints=True, debug="1", train=train)
             self.assertEqual(len(result.splitlines()), 1)
@@ -128,7 +134,7 @@ class OnlineTraining(unittest.TestCase):
             self.assertEqual(set(values), keys)
             values = {k: int(v) for k, v in values.items()}
             self.assertEqual(values["train"], int(train))
-            self.assertEqual(values["train_samples"], 8)
+            self.assertEqual(values["train_samples"], 16)
             self.assertEqual(values["adam_t"], 1)
             self.assertTrue(1 <= values["raw_cpu"] <= 100 and 1 <= values["raw_gpu"] <= 100)
             status = dict(row.split("=") for row in self.command("status").splitlines())
@@ -137,46 +143,101 @@ class OnlineTraining(unittest.TestCase):
             for key in values.keys() & status.keys():
                 self.assertEqual(values[key], int(status[key]), key)
 
-    def test_replay_capacity_and_old_state(self):
+    def read_status(self):
+        return dict(row.split("=") for row in self.command("status").splitlines())
+
+    def test_invalid_telemetry_breaks_both_edges(self):
+        app = "com.example.invalid"
+        for _ in range(17):
+            self.command("step", app=app)
+        before = [file.read_bytes() for file in (self.live, self.replay, self.state/"profiles.bin")]
+        for obs in ("-1,-1,50", "-1,25,45", "40,-1,43", "30,20,-1"):
+            self.command("step", app=app, obs=obs)
+            s = self.read_status()
+            self.assertEqual(s["train_reason"], "telemetry")
+            self.assertEqual(float(s["active_lr"]) + float(s["active_eps_pct"]), 0)
+            self.command("step", app=app)
+            self.assertEqual(self.read_status()["train_reason"], "session")
+        self.command("step", app=app, busy=True)
+        self.assertEqual(self.read_status()["train_reason"], "context")
+        self.command("step", app=app, obs="80,80,92")
+        s = self.read_status()
+        self.assertEqual((s["train_reason"], s["prev_cpu"], s["prev_gpu"]), ("thermal","30","30"))
+        self.assertEqual((s["invalid_samples"], s["train_samples"]), ("4","16"))
+        self.assertEqual(before, [f.read_bytes() for f in (self.live, self.replay, self.state/"profiles.bin")])
+
+    def test_real_weights_and_stable_recovery(self):
+        for _ in range(17):
+            self.command("step")
+        stable = (self.state/"stable.bin").read_bytes()
+        self.assertEqual(stable, self.live.read_bytes())
+        for _ in range(4):
+            self.command("step")
+        current = self.live.read_bytes()
+        self.assertNotEqual(stable[24:24+2431*4], current[24:24+2431*4])
+        self.assertEqual(len(stable),len(current))
+        for bad in (current[:36], current[:24] + struct.pack("f",float("nan")) + current[28:]):
+            self.live.write_bytes(bad)
+            self.command("step")
+            self.assertEqual(self.live.read_bytes(),stable)
+            self.assertEqual(self.read_status()["train_reason"], "rollback")
+        self.assertEqual(self.read_status()["rollbacks"], "2")
+        self.command("reset")
+        self.assertFalse((self.state/"stable.bin").exists())
+        self.status(0,0,0)
+
+    def test_invalid_sensor_holds_that_axis_until_thermal_override(self):
+        self.assertEqual(self.command("step", obs="-1,-1,45").strip(), "100 100")
+        self.assertEqual(self.command("step", obs="-1,-1,93").strip(), "30 30")
+        self.status(2, 0, 0)
+        self.assertFalse(self.replay.exists())
+
+    def test_scene_profiles_and_decay(self):
+        app = "com.example.mix"
+        for _ in range(35):
+            self.command("step", app=app, obs="5,5,40")
+        s = self.read_status()
+        self.assertAlmostEqual(float(s["active_lr"]), 1e-6, places=9)
+        self.assertEqual(float(s["active_eps_pct"]), .25)
+        for _ in range(6):
+            self.command("step", app=app, obs="100,100,55")
+        s = self.read_status()
+        self.assertEqual(s["profile_apps"], "1")
+        self.assertGreaterEqual(int(s["profile_scenes"]), 2)
+        self.assertEqual(float(s["active_eps_pct"]), .5)
+
+    def test_archive_wrap_and_corruption(self):
+        # Exercise the same ring implementation with a smaller test policy.
+        policy = self.root / "ai/policy.txt"
+        policy.write_text(policy.read_text().replace("replay_size 512","replay_size 16"))
+        for _ in range(23):
+            self.command("step", obs="10,10,40")
+        self.status(23,16,2)
+        self.assertEqual(self.read_status()["archive"], "6")
+        data = bytearray(self.replay.read_bytes())
+        self.assertEqual(len(data), 32 + 22 * 160)
+        data[32:36] = struct.pack("f",float("nan"))
+        self.replay.write_bytes(data)
+        for _ in range(12):
+            self.command("step", obs="10,10,40")
+        self.assertEqual(self.read_status()["adam_t"], "5")
+        self.replay.write_bytes(self.replay.read_bytes()[:-1])
+        self.status(35,0,5)
+        self.command("step")
+        self.status(36,1,5)
+        self.replay.write_bytes(b"corrupt")
+        self.status(36,0,5)
+
+    def test_capacity_and_old_state(self):
         for _ in range(69):
             self.command("step")
-        self.status(69, 64, 16)
-        self.assertEqual(struct.unpack_from("i", self.replay.read_bytes()), (64,))
+        self.status(69,68,14)
+        self.assertEqual(self.read_status()["replay_capacity"],"512")
         state = self.state / "state.txt"
         state.write_text(state.read_text().split("train_samples")[0])
         for _ in range(4):
             self.command("step")
-        self.status(73, 64, 17)
-        self.live.write_bytes(self.live.read_bytes()[:36])
-        self.status(73, 64, 0)
-
-    def test_shrink_wrap_and_corrupt_replay(self):
-        for _ in range(7):
-            self.command("step")
-        policy = self.root / "ai/policy.txt"
-        policy.write_text(policy.read_text().replace("replay_size 64", "replay_size 3"))
-        record = struct.Struct("36fifi")
-        data = bytearray(self.replay.read_bytes())
-        self.assertEqual(len(data), 4 + 6 * record.size)
-        for i in range(6):
-            struct.pack_into("f", data, 4 + i * record.size, float(i))
-        self.replay.write_bytes(data)
-        self.command("step")
-        self.status(8, 3, 0)
-        data = bytearray(self.replay.read_bytes())
-        self.assertEqual(len(data), 4 + 3 * record.size)
-        self.assertEqual([record.unpack_from(data, 4 + i * record.size)[0]
-                          for i in range(2)], [4.0, 5.0])
-        self.command("step")
-        self.status(9, 3, 1)
-        truncated = data[:-1]
-        struct.pack_into("i", data, 4 + 36 * 4, -1)
-        self.replay.write_bytes(data)
-        self.status(9, 0, 1)
-        self.replay.write_bytes(truncated)
-        self.status(9, 0, 1)
-        self.command("step")
-        self.status(10, 1, 1)
+        self.status(73,72,15)
 
 
 if __name__ == "__main__":

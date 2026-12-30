@@ -65,6 +65,42 @@ static void test_adaptive(const Net *net, Cfg cfg, const char *snapshot) {
     }
 }
 
+static void test_experience(Net *net, Net *target, Cfg cfg) {
+    FILE *f = tmpfile();
+    assert(f);
+    Store s;
+    assert(!store_read(f, &s, MAX_REPLAY));
+    Trans t = {0};
+    t.x[17] = t.x2[17] = 1;
+    t.a = 3;
+    for (int i = 0; i < MAX_REPLAY + 4 * ARCHIVE_PER_SCENE + 600; i++) {
+        t.x[2] = (i & 1) ? .7f : .2f;
+        t.x[3] = (i & 2) ? .7f : .2f;
+        assert(store_append(f, &s, &t, net->n_actions));
+    }
+    rewind(f);
+    assert(store_read(f, &s, MAX_REPLAY));
+    assert(recent_count(&s) == 512 && archive_count(&s) == 4096);
+    assert(!fseek(f, 0, SEEK_END));
+    assert(ftell(f) == sizeof(Store) + 4608 * sizeof(Record));
+    for (int i = 0; i < 4; i++) {
+        assert(read_slot(f, MAX_REPLAY + i * ARCHIVE_PER_SCENE, &t, net->n_actions));
+        assert(workload(t.x[2], t.x[3]) == i);
+    }
+    t.x[2] = NAN;
+    assert(!store_append(f, &s, &t, net->n_actions));
+    Replay batch;
+    assert(store_batch(f, &s, net, target, &cfg, &batch));
+    assert(batch.count == cfg.batch);
+    fclose(f);
+    cfg.eps = 1;
+    int best = greedy_action(net, t.x2), ng = net->n_gpu;
+    for (int i = 0; i < 100; i++) {
+        int a = choose_action(net, &cfg, t.x2);
+        assert(abs(best/ng - a/ng) + abs(best%ng - a%ng) <= 1);
+    }
+}
+
 static int load_step(Net *net, Cfg cfg) {
     State st;
     state_defaults(&st);
@@ -129,6 +165,7 @@ int main(int argc, char **argv) {
     Cfg cfg;
     cfg_defaults(&cfg);
     if (parse_policy(paths.ai_policy, NULL, &net, &target, &cfg)) return 1;
+    test_experience(&net, &target, cfg);
     int rc = load_step(&net, cfg);
     test_adaptive(&net, cfg, argc == 4 ? argv[3] : NULL);
     if (!rc && argc == 4) {

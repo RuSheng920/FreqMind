@@ -1,9 +1,9 @@
 {
   "schema": "freqmind-model-card v1",
   "module": "freqforge",
-  "model_version": "v1.1",
-  "module_version": "v1.1",
-  "generated_at": "2026-12-31T00:00:41+0800",
+  "model_version": "v1.2",
+  "module_version": "v1.2",
+  "generated_at": "2026-12-31T07:41:14+0800",
   "source_npz": {
     "path": "../freqmind/artifacts/policy_d3qn_seed0.npz",
     "bytes": 12522,
@@ -11,8 +11,8 @@
   },
   "policy_txt": {
     "path": "ai/policy.txt",
-    "bytes": 26021,
-    "sha256": "995a63a392f844512df8e7a11d3b217888fb0923421bc53a3f51ce29d47c3103"
+    "bytes": 26023,
+    "sha256": "a9ab627be4fc0819b81c6e70f9497b14317f3a975af15bace498cc294e6e390b"
   },
   "architecture": {
     "type": "dueling_double_dqn",
@@ -190,12 +190,17 @@
   "runtime": {
     "binary": "bin/freqmindd",
     "device_online_learning": true,
-    "device_batch": 8,
+    "device_batch": 16,
     "device_lr": 2e-06,
     "device_gamma": 0.35,
     "device_learn_every": 4,
     "device_eps": 0.005,
-    "device_replay_size": 64,
+    "device_replay_size": 512,
+    "archive_capacity": 4096,
+    "profile_capacity": 256,
+    "scenes_per_app": 4,
+    "adaptive_rates": true,
+    "target_sync_unit": "accepted_samples",
     "device_target_sync": 200
   },
   "safety": {

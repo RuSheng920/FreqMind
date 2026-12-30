@@ -33,7 +33,7 @@ echo "[1/4] zig: $ZIG ($("$ZIG" version))"
 
 mkdir -p "$HERE/build" "$HERE/bin"
 echo "[2/4] host build + selftest"
-"$ZIG" cc -O2 -o "$HOST" "$SRC" -lm
+"$ZIG" cc -O2 -DFREQMIND_TEST_OBS -o "$HOST" "$SRC" -lm
 "$HOST" selftest 200
 
 echo "[3/4] cross build aarch64-linux-musl (静态，Android 可直接运行)"
