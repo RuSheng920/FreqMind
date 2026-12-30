@@ -1,15 +1,223 @@
-# FreqMind
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
+    <img src="docs/assets/banner-light.svg" alt="FreqMind" width="100%">
+  </picture>
 
-[洁律 JieTune](https://github.com/RuSheng920/JieTune) 的独立训练模型与设备端运行时。Dueling Double DQN 使用 18 个输入和 30 种 CPU / GPU 组合。端侧通过温控约束执行推理与在线学习。
+  <p><strong><a href="https://github.com/RuSheng920/JieTune">洁律 JieTune</a> 的独立训练模型与设备端运行时</strong><br>Dueling Double DQN · 18 维状态输入 · 30 种 CPU / GPU 组合动作 · 端侧温控约束下推理与在线学习</p>
 
-## 开发与发布
+  <p>
+    <a href="https://github.com/RuSheng920/FreqMind/releases/latest"><img src="https://img.shields.io/github/v/release/RuSheng920/FreqMind?style=flat-square&color=8b5cf6&label=Release" alt="Release"></a>
+    <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+">
+    <img src="https://img.shields.io/badge/Runtime-C99%20%C2%B7%20ARM64%20musl-06b6d4?style=flat-square" alt="C99 ARM64">
+    <img src="https://img.shields.io/badge/Agent-D3QN-8b5cf6?style=flat-square" alt="D3QN">
+    <img src="https://img.shields.io/badge/Params-2%2C431-0ea5e9?style=flat-square" alt="2431 params">
+  </p>
 
-1. 使用 Python 3.11+ 安装 `pip install -r requirements.txt`。模型版本在 `VERSION`，使用 1.0、1.1 等稳定版本号。
-2. 训练入口见 `python -m freqmind.train --help` 和 `freqmind/factored.py`。当前基准权重为 `freqmind/artifacts/policy_d3qn_seed0.npz`。先修改 VERSION，再用 `python -m freqmind.export` 更新策略与模型卡。
-3. 如果修改了端侧源码，在 Git Bash 或 Linux 使用 Zig 0.13.0 运行 `bash freqforge/build-ai.sh`。提交导出文件和对应 ARM64 程序，推送到 main。
-4. 使用已登录 GitHub CLI 的维护者账号运行 `python publish.py --publish`。脚本发布含策略、模型卡及运行程序的 FreqMind.zip 和校验清单，随后触发模块更新。仅运行 `python publish.py` 时生成本地包。
-5. 如果云端工作流未启用，请把最新的 JieTune 主分支检出到本仓库的同级目录，发布脚本会自动调用它。
+  <p>
+    <a href="#-模型概览">模型概览</a> ·
+    <a href="#-android-端侧自适应">Android 端侧自适应</a> ·
+    <a href="#-安全层约束">安全层约束</a> ·
+    <a href="#-目录与架构">目录与架构</a> ·
+    <a href="#-开发与发布">开发与发布</a> ·
+    <a href="#-测试与校验">测试与校验</a>
+  </p>
 
-[下载正式版](https://github.com/RuSheng920/FreqMind/releases/latest) · [管理端](https://github.com/RuSheng920/JieTune-App)
+  <p>
+    <a href="https://github.com/RuSheng920/FreqMind/releases/latest"><b>⬇ 下载正式版</b></a> &nbsp;·&nbsp;
+    <a href="https://github.com/RuSheng920/JieTune">洁律模块</a> &nbsp;·&nbsp;
+    <a href="https://github.com/RuSheng920/JieTune-App">管理端 App</a>
+  </p>
+</div>
 
-模型组件包由模块打包程序使用。手机用户请安装完整模块。
+---
+
+> [!NOTE]
+> **给手机用户**：本仓库发布的是供 JieTune 模块打包程序使用的**模型组件包**（`FreqMind.zip`，含策略、模型卡与 ARM64 运行程序），不能单独刷入手机。手机用户请直接安装完整模块 **[JieTune](https://github.com/RuSheng920/JieTune/releases/latest)**。
+
+## 🧠 模型概览
+
+FreqMind 是一个轻量到极致的强化学习调频策略网络：Python 侧负责仿真预训练、评估与导出；设备侧由单文件 C99 程序 `freqmindd`（交叉编译为 `aarch64-linux-musl` 静态可执行文件）完成毫秒级推理与在线学习，不依赖 Python 或大型推理框架。
+
+| 项目 | 参数 |
+| --- | --- |
+| 算法 | **Dueling Double DQN**（`Q(s,a) = V(s) + A(s,a) − mean(A)`；在线网选动作、目标网估值） |
+| 网络规模 | `18 → 48 → (V, A)` 全连接，共 **2,431** 个参数 |
+| 输入特征（18 维） | CPU/GPU 利用率与需求（含一阶差分）、余量 `headroom`、当前 `cpu_cap`/`gpu_cap`、CPU/GPU 温度、CPU/GPU 频率、`gpu_mem`、CPU/GPU 功耗、`bias` |
+| 动作空间（30 种） | CPU 上限百分比 `{30, 45, 60, 75, 87, 100}`（6 档） × GPU 上限百分比 `{30, 50, 65, 82, 100}`（5 档） |
+| 奖励构成 | 性能权重 `1.0`、能耗权重 `1.0`（功耗按频率 **2.5 次方**增长估算）、欠频损失 `0.4`、超温惩罚 `0.6`、调频抖动惩罚 `0.05`；端侧 `runtime.py` 通过 `reward.py` 的 `observed_reward` 按相邻两帧观测与实际执行上限计算奖励，与 `freqmindd` 保持一致 |
+| 基准权重 | `freqmind/artifacts/policy_d3qn_seed0.npz`（`d3qn`，`seed=0`，30,000 步仿真预训练） |
+| 设备端在线学习 | 学习率 `2e-6`、折扣 `γ = 0.35`、探索率 `0.5%`、batch `8`、样本池容量 `64`；首次满 `8` 条样本后启动更新，此后每新增 `4` 条更新一次；目标网络每 `200` 次更新同步 |
+
+## 📱 Android 端侧自适应
+
+在共享 D3QN 权重之上，端侧 C 程序还提供**按前台应用画像微调**与**设备压力感知暂停**，且不改变模型卡和 18 维输入格式：
+
+### 按应用微调（`freqforge/src/adaptive.h`）
+
+- **需求估计**：每个有效观测以利用率乘以「上次目标百分比」估算 CPU、GPU 实际需求，指数移动平均（EMA）的新样本权重为 **`1/8`**。每个部件至少需要 **4 个有效观测**后才开始独立微调。
+- **微调步长与防抖**：以 **1 个百分点**为单位微调；平稳时抑制 1 个百分点的来回波动；回放到训练样本时动作会映射回最近的离散动作档，奖励按微调后的目标上限计算。
+- **上下文连续性**：切换应用时保留设备温控计数，但丢弃跨应用的连续训练样本转换，避免把上一个应用的负载归因到下一个应用。
+
+### 系统压力与电池保护（`freqforge/src/device_context.h`）
+
+只读采集电池与系统 PSI 压力，**不参与写节点，仍由系统管理电池和温控**：
+
+- 当内存 PSI 缺失时，用可用内存比例估算内存压力；其他未知/读取失败的读数不会触发对应保护规则。
+- **默认暂停在线更新的触发条件**（满足其一即暂缓学习）：内存压力达到 **20** 或 I/O 压力达到 **20**、CPU 压力达到 **50**、电池温度达到 **42°C**，或**未充电且剩余电量不超过 5%**。
+
+### 运行接口与环境变量
+
+| 变量 / 接口 | 行为 |
+| --- | --- |
+| `FREQFORGE_APP` | 传入**有效包名**时启用该应用的独立记录；显式传入空值或非法值时**只推理不学习**；完全省略时保持与旧版守护进程兼容的**共享训练**模式 |
+| `state/ai/profiles.bin` | 应用记录存储文件（位于模块目录下），使用包名的 **64 位散列**作为索引，最多保留 **32 项**，满时替换最久未更新的一项（散列可通过枚举已安装包名匹配回具体应用） |
+| `FREQFORGE_HINTS=1` | 开启后，`freqmindd step` 在输出的 CPU、GPU 百分比之后**追加本轮建议延长轮询的秒数**（对应 `ai status` 的 `extra_delay`） |
+
+## 🛡 安全层约束
+
+强化学习输出**永远不直接裸写频率**——Python `safety.py` 与端侧 C 代码 `freqmindd.c` 的 `shield_apply` 保持语义一致的安全屏蔽层：
+
+| 触发条件 | 强制动作 |
+| --- | --- |
+| 温度 `>= 92°C`（硬阈值） | **立即强制最低档**，不受单步限幅拖延 |
+| 连续 3 步触发硬阈值 | 进入 **10 步硬冷却** |
+| 温度 `>= 80°C`（软阈值） | 限制软上限：**CPU ≤ 75% / GPU ≤ 70%** |
+| 任意时刻下限保护 | **CPU / GPU 均不低于 25%** |
+| 非紧急常规调节 | 单步升降限幅 **±60%**，抑制频率抖动 |
+
+模型卡 `freqforge/ai/model.json` 遵循 `freqmind-model-card v1` 规范，记录 `model_version`（恒等于 `v<VERSION>`）、网络结构、动作网格、训练超参、端侧在线参数，以及源 `policy_d3qn_seed0.npz` 与导出 `policy.txt` 的字节数和 **SHA-256**；模块加载时会进行校验。
+
+## 📁 目录与架构
+
+```mermaid
+flowchart LR
+    subgraph HOST["训练与导出侧 · Python 3.11+ (freqmind/)"]
+        SIM["sim.py 仿真环境<br/>telemetry.py 遥测"]
+        AGENT["agent.py / factored.py<br/>D3QN 或 CPU/GPU 分路预训练合并"]
+        SAFE1["safety.py 安全层"]
+        EXP["export.py 导出<br/>artifacts.py 模型卡与校验"]
+        NPZ["artifacts/policy_d3qn_seed0.npz"]
+        SIM --> AGENT
+        AGENT --> SAFE1
+        AGENT --> NPZ
+        NPZ --> EXP
+    end
+    subgraph DEV["设备端 · ARM64 (freqforge/src/)"]
+        ADP["adaptive.h 应用画像微调<br/>device_context.h 压力与电池保护"]
+        BIN["freqmindd.c 主运行时<br/>→ bin/freqmindd (C99 静态编译)"]
+        SAFE2["shield_apply 温控安全屏蔽"]
+        ADP --> BIN
+        BIN --> SAFE2
+    end
+    POL["ai/policy.txt · ai/model.json"]
+    JIETUNE["JieTune 模块 lib/ai.sh<br/>传入 FREQFORGE_APP · 应用簇形状与上限"]
+    EXP --> POL
+    POL --> JIETUNE
+    JIETUNE --> BIN
+    SAFE2 --> JIETUNE
+```
+
+<details>
+<summary><b>📂 完整目录结构（点击展开）</b></summary>
+
+```text
+├── freqmind/                  # Python 训练 / 仿真 / 导出包（依赖仅 numpy、psutil）
+│   ├── config.py              # 动作网格、D3QN 超参、安全阈值、奖励权重、设备端在线参数
+│   ├── features.py            # 18 维特征构造
+│   ├── model.py / agent.py    # Dueling Double DQN 网络与智能体
+│   ├── factored.py            # CPU / GPU 分路预训练并合并价值函数
+│   ├── sim.py / telemetry.py  # 仿真负载/温度/功耗模型与主机遥测
+│   ├── safety.py              # 温控与限幅安全层（与 C 端语义一致）
+│   ├── reward.py              # 端侧观测奖励函数（与 freqmindd 对齐）
+│   ├── runtime.py             # 主机侧推理/在线运行（默认 dry-run，支持 --benchmark）
+│   ├── export.py              # NPZ 权重 → 设备端文本策略 policy.txt
+│   ├── artifacts.py           # 模型卡生成、默认权重解析与 --verify 只读校验
+│   ├── train.py / tune.py     # 训练与参数整定入口
+│   ├── artifacts/             # 基准权重 policy_d3qn_seed0.npz 与指标
+│   └── tests/                 # Python 单元测试
+└── freqforge/                 # 端侧交付物
+    ├── src/freqmindd.c        # C99 主文件：推理 + 在线学习 + shield_apply
+    ├── src/adaptive.h         # 按前台应用估算需求与微调画像
+    ├── src/device_context.h   # 只读电池温度与系统 PSI / 内存压力检测
+    ├── bin/freqmindd          # 已跟踪的 ARM64 musl 静态可执行程序
+    ├── ai/policy.txt          # 导出的设备端策略（只由 export 生成）
+    ├── ai/model.json          # 模型卡与 SHA-256（只由 export/artifacts 生成）
+    ├── build-ai.sh            # Zig 0.13.0 交叉编译脚本（自动定位 Python 包 ziglang）
+    └── tests/                 # C 自测、设备上下文与在线训练对齐测试
+```
+
+</details>
+
+## 🛠 开发与发布
+
+> [!TIP]
+> 手机端最终使用的是完整模块 `JieTune`，FreqMind 的 `VERSION`（格式 `1.0`、`1.1` 等稳定号）决定模型组件版本 `model_version`（`v<VERSION>`）。
+
+### 1. 准备环境
+
+使用 **Python 3.11+** 安装依赖：
+
+```powershell
+pip install -r requirements.txt
+```
+
+### 2. 训练与导出策略
+
+- 训练入口与参数说明：`python -m freqmind.train --help`（支持 `--algo d3qn|dqn`、`--factored` 分路预训练合并、`--steps`、`--seed`、`--export` 等），分路合并逻辑见 `freqmind/factored.py`。
+- 当前基准权重为 `freqmind/artifacts/policy_d3qn_seed0.npz`。
+- **标准改版本流程**：先修改 `VERSION`，再运行导出命令更新 `policy.txt` 与 `model.json`，保证 `model_version` 与 SHA-256 一致：
+
+  ```powershell
+  # 例如训练并导出（注意 --export 会写出策略文件，请勿随意覆盖基准）
+  python -m freqmind.train --algo d3qn --steps 60000 --seed 0 --export
+
+  # 修改权重或 VERSION 后，从基准 NPZ 重新导出 policy.txt 与 model.json
+  python -m freqmind.export
+  ```
+
+### 3. 编译设备端程序（修改 C 源码时）
+
+如果修改了 `freqforge/src/freqmindd.c`、`adaptive.h` 等端侧源码，在 **Git Bash 或 Linux** 使用 **Zig 0.13.0** 交叉编译（脚本会自动从已安装的 Python 包 `ziglang` 0.13.0 找到编译器，无需 PATH 中有 gcc/clang），随后提交导出文件、对应 ARM64 程序并推送到 `main`：
+
+```sh
+sh freqforge/build-ai.sh
+```
+
+### 4. 发布正式组件包
+
+使用已登录 GitHub CLI（`gh`）的维护者账号在 PowerShell 7 中运行：
+
+```powershell
+# 正式发布 FreqMind.zip（含策略、模型卡及 freqmindd 运行程序）与校验清单，随后触发模块更新
+python publish.py --publish
+
+# 仅运行不带 --publish 的命令：只在本地生成 dist/ 下的包，不发布 Release
+python publish.py
+```
+
+- 如果云端模块工作流未启用，请把最新的 **JieTune 主分支**检出到本仓库的同级目录（与 `FreqMind` 同级），发布脚本会自动调用它的 `release.py`。
+- 发布前会强校验模型卡 `model_version` 以及 `policy.txt` / 源 NPZ 的 SHA-256；请勿覆盖既有 tag 或 Release 附件。
+
+## ✅ 测试与校验
+
+```powershell
+# 只读校验模型卡与 policy.txt 哈希（不改写文件）
+python -m freqmind.artifacts --verify
+
+# 定向单元测试（使用点分模块路径）
+python -m unittest freqmind.tests.test_artifacts
+python -m unittest freqmind.tests.test_freqmind
+python -m unittest freqmind.tests.test_factored.FactoredTest.test_export_matches_checkpoint
+```
+
+> [!WARNING]
+> 全量测试中的已知例外：`freqmind/tests/test_factored.py` 的 `test_new_and_old_policy_grid` 硬编码读取未入库的历史文件 `freqmind/artifacts/policy_v170.npz`，在本仓库全新检出下会报文件缺失，其余用例均可单独点分运行通过。请勿为了跑通它把大文件随意拷入仓库。
+
+---
+
+<div align="center">
+  <sub>作者：<a href="https://github.com/RuSheng920">凡世如笙</a> · 服务于 <a href="https://github.com/RuSheng920/JieTune">JieTune · 洁律</a></sub><br>
+  <sub><a href="https://github.com/RuSheng920/JieTune">JieTune 模块</a> · <a href="https://github.com/RuSheng920/JieTune-App">JieTune-App 管理端</a> · <a href="https://github.com/RuSheng920/FreqMind">FreqMind 模型</a></sub>
+</div>
