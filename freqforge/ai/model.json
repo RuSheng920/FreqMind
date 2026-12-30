@@ -1,0 +1,210 @@
+{
+  "schema": "freqmind-model-card v1",
+  "module": "freqforge",
+  "model_version": "v1.0",
+  "module_version": "v1.0",
+  "generated_at": "2026-12-30T07:43:18+0800",
+  "source_npz": {
+    "path": "../freqmind/artifacts/policy_d3qn_seed0.npz",
+    "bytes": 12522,
+    "sha256": "83f1bf39137a342c6407de14e706df9f1e09490786c7b922da97d4426c4f2091"
+  },
+  "policy_txt": {
+    "path": "ai/policy.txt",
+    "bytes": 26021,
+    "sha256": "995a63a392f844512df8e7a11d3b217888fb0923421bc53a3f51ce29d47c3103"
+  },
+  "architecture": {
+    "type": "dueling_double_dqn",
+    "feature_dim": 18,
+    "hidden": 48,
+    "n_actions": 30,
+    "dueling": true,
+    "params": 2431,
+    "cpu_levels": [
+      30,
+      45,
+      60,
+      75,
+      87,
+      100
+    ],
+    "gpu_levels": [
+      30,
+      50,
+      65,
+      82,
+      100
+    ],
+    "feature_names": [
+      "cpu_util",
+      "gpu_util",
+      "demand_cpu",
+      "demand_gpu",
+      "demand_cpu_d",
+      "demand_gpu_d",
+      "headroom_cpu",
+      "headroom_gpu",
+      "cpu_cap",
+      "gpu_cap",
+      "cpu_temp",
+      "gpu_temp",
+      "cpu_freq",
+      "gpu_freq",
+      "gpu_mem",
+      "cpu_power",
+      "gpu_power",
+      "bias"
+    ]
+  },
+  "training": {
+    "algo": "d3qn",
+    "steps": 30000,
+    "seed": 0,
+    "episodes_train": 75,
+    "dqn": {
+      "mean_return": 305.55459057044453,
+      "std_return": 17.55046737330656
+    },
+    "baselines": {
+      "fixed_100": 219.0706863625367,
+      "fixed_80": 266.12569869798847,
+      "fixed_60": 275.5623434808459,
+      "fixed_45": 256.0560521064945
+    },
+    "per_scenario": {
+      "idle": {
+        "dqn": 370.46470638224025,
+        "fixed_100": 288.33756915065715,
+        "fixed_80": 326.3705645985032,
+        "fixed_60": 346.51000925268596
+      },
+      "web": {
+        "dqn": 326.9355176600007,
+        "fixed_100": 237.84839119848357,
+        "fixed_80": 279.73392484811234,
+        "fixed_60": 293.8182653079343
+      },
+      "video": {
+        "dqn": 327.83050142989424,
+        "fixed_100": 223.14180423112907,
+        "fixed_80": 276.79483014894146,
+        "fixed_60": 305.476139612335
+      },
+      "game": {
+        "dqn": 210.56689740626527,
+        "fixed_100": 140.46163133685508,
+        "fixed_80": 200.74226599572384,
+        "fixed_60": 174.86618829442273
+      },
+      "compile": {
+        "dqn": 264.43833686227833,
+        "fixed_100": 197.0911457661664,
+        "fixed_80": 222.71410352719448,
+        "fixed_60": 200.8365367457812
+      },
+      "gpu_train": {
+        "dqn": 225.95344753628936,
+        "fixed_100": 109.99652263503393,
+        "fixed_80": 208.9339479265393,
+        "fixed_60": 188.93390394601096
+      },
+      "mixed": {
+        "dqn": 288.5209379086446,
+        "fixed_100": 193.72609015582196,
+        "fixed_80": 244.03187131734774,
+        "fixed_60": 262.1887719931367
+      },
+      "d_static": {
+        "dqn": 373.90115460164543,
+        "fixed_100": 295.0582096158758,
+        "fixed_80": 331.60373491973843,
+        "fixed_60": 351.98883697117753
+      },
+      "d_media": {
+        "dqn": 355.64249947036103,
+        "fixed_100": 252.25194314279014,
+        "fixed_80": 301.2860102477837,
+        "fixed_60": 329.4160566369102
+      },
+      "d_music": {
+        "dqn": 374.0256621700066,
+        "fixed_100": 288.92779857873006,
+        "fixed_80": 327.5320247210158,
+        "fixed_60": 349.0823862718679
+      },
+      "d_social": {
+        "dqn": 345.122145079531,
+        "fixed_100": 248.98229063915826,
+        "fixed_80": 295.40472281393403,
+        "fixed_60": 314.61550710175464
+      },
+      "d_reading": {
+        "dqn": 373.7633025250723,
+        "fixed_100": 292.5716389497993,
+        "fixed_80": 329.9926626783713,
+        "fixed_60": 350.835734567423
+      },
+      "d_nav": {
+        "dqn": 329.3056015259508,
+        "fixed_100": 223.50201651758653,
+        "fixed_80": 277.8087956586029,
+        "fixed_60": 304.10393902290184
+      },
+      "d_camera": {
+        "dqn": 251.40292240508478,
+        "fixed_100": 168.26957299177406,
+        "fixed_80": 227.54632328437503,
+        "fixed_60": 234.22150510989835
+      },
+      "d_game": {
+        "dqn": 194.22559000184097,
+        "fixed_100": 119.37542529375052,
+        "fixed_80": 185.65432829651905,
+        "fixed_60": 147.08727624143535
+      }
+    },
+    "parameters": {
+      "lr": 0.002,
+      "gamma": 0.35,
+      "w_lat": 0.45,
+      "w_switch": 0.05,
+      "masked": [
+        "cpu_freq",
+        "gpu_freq",
+        "gpu_mem"
+      ],
+      "method": "factored",
+      "updates_per_axis": 13000,
+      "change_cost": 0.008,
+      "saturation_cost": 0.45,
+      "paused_fraction": 0.4
+    },
+    "evaluation": {
+      "w_lat": 0.5,
+      "w_switch": 0.02,
+      "mixed_seed": 12345,
+      "scenario_seed": 777
+    }
+  },
+  "runtime": {
+    "binary": "bin/freqmindd",
+    "device_online_learning": true,
+    "device_batch": 8,
+    "device_lr": 2e-06,
+    "device_gamma": 0.35,
+    "device_learn_every": 4,
+    "device_eps": 0.005,
+    "device_replay_size": 64,
+    "device_target_sync": 200
+  },
+  "safety": {
+    "temp_soft": 80.0,
+    "temp_hard": 92.0,
+    "soft_cpu_pct": 75,
+    "soft_gpu_pct": 70,
+    "min_cpu_pct": 25,
+    "min_gpu_pct": 25,
+    "max_switch": 60
+  }
+}
