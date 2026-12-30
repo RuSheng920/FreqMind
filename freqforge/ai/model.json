@@ -1,9 +1,9 @@
 {
   "schema": "freqmind-model-card v1",
   "module": "freqforge",
-  "model_version": "v1.0",
-  "module_version": "v1.0",
-  "generated_at": "2026-12-30T07:43:18+0800",
+  "model_version": "v1.1",
+  "module_version": "v1.1",
+  "generated_at": "2026-12-31T00:00:41+0800",
   "source_npz": {
     "path": "../freqmind/artifacts/policy_d3qn_seed0.npz",
     "bytes": 12522,

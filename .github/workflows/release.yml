@@ -1,0 +1,65 @@
+name: Release FreqMind
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - VERSION
+      - freqforge/**
+      - freqmind/**
+      - publish.py
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: freqmind-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check whether VERSION is already released
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(tr -d '\r\n' < VERSION)"
+          if gh release view "$tag" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "already=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Release $tag already exists, nothing to publish"
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install dependencies
+        if: steps.check.outputs.already != 'true'
+        run: python -m pip install ziglang==0.13.0 -r requirements.txt
+      - name: Build and test runtime and model
+        if: steps.check.outputs.already != 'true'
+        run: |
+          bash freqforge/build-ai.sh
+          python -m freqmind.artifacts --verify
+          python -m unittest freqmind.tests.test_artifacts freqmind.tests.test_freqmind freqmind.tests.test_tune
+          python freqforge/tests/online-training.py
+          python -c "import os,ziglang; print(os.path.join(os.path.dirname(ziglang.__file__), 'zig'))" > /tmp/zig-path
+          "$(cat /tmp/zig-path)" cc -O2 -I freqforge/src freqforge/tests/device-context.c -lm -o /tmp/device-context-test
+          (cd /tmp && /tmp/device-context-test)
+          "$(cat /tmp/zig-path)" cc -O2 -I freqforge/src freqforge/tests/model-runtime.c -lm -o /tmp/model-runtime-test
+          /tmp/model-runtime-test "$PWD/freqforge" > /tmp/model-runtime.log
+      - name: Publish release and notify JieTune
+        if: steps.check.outputs.already != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JIE_TUNE_DISPATCH_TOKEN: ${{ secrets.JIE_TUNE_DISPATCH_TOKEN }}
+        run: python publish.py --publish

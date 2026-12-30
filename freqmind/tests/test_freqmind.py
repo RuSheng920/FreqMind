@@ -17,6 +17,8 @@ from freqmind.config import Config, CPU_LEVELS, GPU_LEVELS, decode_action, encod
 from freqmind.features import FEATURE_DIM, FEATURE_NAMES, build_features
 from freqmind.model import MLP, DuelingMLP, load_net
 from freqmind.export import export_policy, net_from_policy, read_policy
+from freqmind.reward import observed_reward, observed_reward_components
+from freqmind.runtime import RewardTracker
 from freqmind.safety import SafetyShield
 from freqmind.sim import SimEnv
 
@@ -149,6 +151,38 @@ class SimEnvTest(unittest.TestCase):
             for _ in range(5):
                 _, r, _, _ = env.step(a)
                 self.assertTrue(np.isfinite(r))
+
+
+class RewardAgreementTest(unittest.TestCase):
+    def setUp(self):
+        self.cfg = Config()
+        self.previous = {
+            "prev_cpu_pct": 60,
+            "prev_gpu_pct": 65,
+        }
+        self.current = {
+            "cpu_util": 0.98,
+            "gpu_util": 0.50,
+            "cpu_temp": 84.0,
+            "gpu_temp": 79.0,
+            "cpu_power": 32.5,
+            "gpu_power": 57.5,
+        }
+
+    def test_observed_reward_components_are_stable(self):
+        terms = observed_reward_components(self.cfg, self.previous, 75, 50, self.current)
+        self.assertEqual(terms["sat_cpu"], 1.0)
+        self.assertEqual(terms["sat_gpu"], 0.0)
+        self.assertAlmostEqual(terms["perf"], 0.5)
+        self.assertAlmostEqual(terms["energy"], 0.5 * (32.5 / 65.0 + 57.5 / 115.0))
+        self.assertAlmostEqual(terms["thermal"], 0.2)
+        self.assertAlmostEqual(terms["switch"], (15.0 + 15.0) / 200.0)
+
+    def test_reward_tracker_delegates_to_observed_definition(self):
+        tracker = RewardTracker(self.cfg)
+        expected = observed_reward(self.cfg, self.previous, 75, 50, self.current)
+        self.assertAlmostEqual(tracker.reward(self.previous, 75, 50, self.current), expected)
+        self.assertAlmostEqual(expected, 0.5 - 0.5 - 0.4 * 0.5 - 0.6 * 0.2 - 0.05 * 0.15)
 
 
 class AgentTest(unittest.TestCase):

@@ -24,37 +24,19 @@ import numpy as np
 from .agent import DQNAgent
 from .config import Config, decode_action, num_actions
 from .features import FEATURE_DIM, build_features
+from .reward import observed_reward
 from .safety import SafetyShield
 from .telemetry import Telemetry
 
 
 class RewardTracker:
-    """用相邻两帧观测算奖励（与 sim.py 的奖励定义一致）。"""
+    """用相邻两帧观测和实际执行的上限计算端侧奖励，与 freqmindd 对齐。"""
 
     def __init__(self, cfg):
         self.cfg = cfg
 
     def reward(self, obs_prev, act_cpu, act_gpu, obs_now):
-        cfg = self.cfg
-        cap_c = act_cpu / 100.0
-        cap_g = act_gpu / 100.0
-        cpu_util = float(obs_now.get("cpu_util", 0.0))
-        gpu_util = float(obs_now.get("gpu_util", 0.0))
-        # 利用率接近饱和说明供给不足（欠频），性能受损
-        loss_c = max(0.0, min(1.0, cpu_util) - 1.0 + 0.0)  # 利用率本身<=1，改看"是否顶到 100%"
-        sat_c = 1.0 if cpu_util >= 0.97 else 0.0
-        sat_g = 1.0 if gpu_util >= 0.97 else 0.0
-        perf = 1.0 - 0.5 * (sat_c + sat_g)
-        p_cpu = float(obs_now.get("cpu_power", 0.0))
-        p_gpu = float(obs_now.get("gpu_power", 0.0))
-        energy = 0.5 * (p_cpu / 65.0 + p_gpu / 115.0)
-        temp = max(float(obs_now.get("cpu_temp", 45.0)), float(obs_now.get("gpu_temp", 45.0)))
-        thermal = max(0.0, temp - cfg.temp_soft) / 20.0
-        switch = (abs(act_cpu - float(obs_prev.get("prev_cpu_pct", act_cpu)))
-                  + abs(act_gpu - float(obs_prev.get("prev_gpu_pct", act_gpu)))) / 200.0
-        return (cfg.w_perf * perf - cfg.w_energy * energy
-                - cfg.w_lat * 0.5 * (sat_c + sat_g)
-                - cfg.w_thermal * thermal - cfg.w_switch * switch)
+        return observed_reward(self.cfg, obs_prev, act_cpu, act_gpu, obs_now)
 
 
 class OnlineRuntime:

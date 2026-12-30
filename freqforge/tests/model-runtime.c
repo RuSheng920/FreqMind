@@ -4,6 +4,66 @@
 #define main freqmind_main
 #include "freqmindd.c"
 #undef main
+#undef NDEBUG
+#include <assert.h>
+
+static void test_adaptive(const Net *net, Cfg cfg, const char *snapshot) {
+    Profiles db = {0};
+    Profile *light = profile_find(&db, app_key("com.example.light"), 1);
+    Profile *busy = profile_find(&db, app_key("com.example.busy"), 1);
+    assert(light && busy && light != busy);
+    assert(!app_key("../invalid") && !app_key("com..invalid"));
+    Obs obs = {.cpu_valid=1, .gpu_valid=1, .prev_cpu_pct=75, .prev_gpu_pct=82,
+               .cpu_temp=50, .gpu_temp=50};
+    for (int i = 0; i < 4; i++) {
+        obs.cpu_util = obs.gpu_util = 0.1f;
+        profile_update(light, &obs, i);
+        obs.cpu_util = obs.gpu_util = 0.96f;
+        profile_update(busy, &obs, i + 4);
+    }
+    State st;
+    state_defaults(&st);
+    DeviceContext ctx = {-1, -1, -1, -1, -1, -1};
+    int idx = encode_action(net, 60, 65), out, cpu, gpu;
+    adaptive_action(&cfg, &st, net, &obs, ctx, light, 1, idx, &out, &cpu, &gpu);
+    assert(cpu == 54 && gpu == 59 && out == idx);
+    adaptive_action(&cfg, &st, net, &obs, ctx, busy, 1, idx, &out, &cpu, &gpu);
+    assert(cpu == 66 && gpu == 71 && out == idx);
+    ctx.io_pressure = 22;
+    assert(context_busy(ctx));
+    adaptive_action(&cfg, &st, net, &obs, ctx, busy, 0, idx, &out, &cpu, &gpu);
+    assert(cpu == 60 && gpu == 65);
+    ctx.io_pressure = 0;
+    ctx.battery_pct = 12;
+    ctx.charging = 0;
+    adaptive_action(&cfg, &st, net, &obs, ctx, busy, 0, idx, &out, &cpu, &gpu);
+    assert(cpu == 57 && gpu == 62);
+    ctx.charging = 1;
+    obs.cpu_util = obs.gpu_util = 0.1f;
+    assert(adaptive_action(&cfg, &st, net, &obs, ctx, light, 0, idx, &out, &cpu, &gpu));
+    idx = encode_action(net, 100, 100);
+    ctx.battery_temp_decic = 420;
+    adaptive_action(&cfg, &st, net, &obs, ctx, busy, 0, idx, &out, &cpu, &gpu);
+    assert(cpu <= 75 && gpu <= 70 && context_busy(ctx));
+    ctx.battery_temp_decic = 350;
+    obs.cpu_util = obs.gpu_util = 1;
+    for (int i = 0; i < 12; i++) {
+        obs.cpu_temp = i < 3 ? 92 : 50;
+        assert(!adaptive_action(&cfg, &st, net, &obs, ctx, busy, 0, idx, &out, &cpu, &gpu));
+        assert(cpu == 30 && gpu == 30);
+    }
+    for (int i = 2; i <= PROFILE_COUNT; i++)
+        profile_find(&db, i, 1)->last_step = i + 10;
+    assert(!profile_find(&db, app_key("com.example.light"), 0));
+    assert(profile_find(&db, app_key("com.example.busy"), 0) == busy);
+    if (snapshot) {
+        Profiles restored = {0};
+        assert(profiles_save(snapshot, &db) == 0);
+        profiles_load(snapshot, &restored);
+        Profile *saved = profile_find(&restored, app_key("com.example.busy"), 0);
+        assert(saved && saved->samples == 4 && saved->cpu == busy->cpu && saved->gpu == busy->gpu);
+    }
+}
 
 static int load_step(Net *net, Cfg cfg) {
     State st;
@@ -39,7 +99,10 @@ static int load_step(Net *net, Cfg cfg) {
 static int bench(Net *net, Net *target, Cfg *cfg, int count, const char *out) {
     State st;
     state_defaults(&st);
-    Trans rep[MAX_REPLAY] = {0};
+    Replay replay = {0};
+    replay_init(&replay, MAX_REPLAY);
+    Trans *rep = replay.items;
+    replay.count = MAX_REPLAY;
     srand(7);
     for (int i = 0; i < MAX_REPLAY; i++) {
         Obs obs;
@@ -52,7 +115,7 @@ static int bench(Net *net, Net *target, Cfg *cfg, int count, const char *out) {
         rep[i].r = (float)(i % 10) * 0.1f;
     }
     clock_t start = clock();
-    for (int i = 0; i < count; i++) learn_once(net, target, cfg, rep, MAX_REPLAY);
+    for (int i = 0; i < count; i++) learn_once(net, target, cfg, &replay);
     double elapsed = (double)(clock() - start) / CLOCKS_PER_SEC;
     printf("updates=%d us_per_update=%.3f\n", count, 1e6 * elapsed / count);
     return save_live(out, net, target);
@@ -67,6 +130,7 @@ int main(int argc, char **argv) {
     cfg_defaults(&cfg);
     if (parse_policy(paths.ai_policy, NULL, &net, &target, &cfg)) return 1;
     int rc = load_step(&net, cfg);
+    test_adaptive(&net, cfg, argc == 4 ? argv[3] : NULL);
     if (!rc && argc == 4) {
         int count = atoi(argv[2]);
         rc = count > 0 ? bench(&net, &target, &cfg, count, argv[3]) : 1;

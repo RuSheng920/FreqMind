@@ -1,5 +1,6 @@
 """Reproduce the Android parameter sweep without overwriting the shipped policy."""
 from concurrent.futures import ProcessPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 import argparse
 import json
@@ -47,20 +48,27 @@ def train_trial(name):
     print("trained", name, flush=True)
 
 
-def evaluate(path, scenario, seeds, *, online=None, paused=False, policy=V170, device_power=False):
-    """Always score with the v1.6 reward. Keep test loads separate from the policy RNG."""
+def evaluate(path, scenario, seeds, *, online=None, paused=False, policy=V170, device_power=False,
+             learn_every=4):
+    """Score with the v1.6 reward. paused can be a flag or a function of the step index."""
     ref = replace(policy, w_perf=1., w_energy=1., w_lat=0.5, w_switch=0.02, w_thermal=0.6)
     actions = num_actions(ref.cpu_levels, ref.gpu_levels)
+    cfg = ref
+    if online is not None:
+        capacity = min(64, max(1, online.replay_size))
+        cfg = replace(online, replay_size=capacity, batch=min(capacity, max(1, online.batch)))
+    learn_every = max(4, learn_every)
+    base = DQNAgent.load(cfg, FEATURE_DIM, actions, str(path))
+    if base.n_actions != actions or base.q.ba.size != actions:
+        raise ValueError("policy action count does not match scoring grid")
     rows = []
     for seed in seeds:
         env = SimEnv(ref, seed=seed, scenario=scenario)
         obs = env.reset()
         shield = SafetyShield(ref)
-        cfg = online or ref
-        agent = DQNAgent.load(cfg, FEATURE_DIM, actions, str(path))
-        if agent.n_actions != actions or agent.q.ba.size != actions:
-            raise ValueError("policy action count does not match scoring grid")
+        agent = deepcopy(base) if online else base
         agent.replay_rng.seed(seed)
+        train_samples = 0
         rng = np.random.default_rng(seed + 30000)
         tracker = RewardTracker(cfg)
         prev = last_x = last_action = None
@@ -73,22 +81,26 @@ def evaluate(path, scenario, seeds, *, online=None, paused=False, policy=V170, d
                 # Like freqmindd, derive the power features from noisy utilization, not latent demand.
                 obs["cpu_power"] = env._power_cpu(obs["prev_cpu_pct"] / 100, obs["cpu_util"])
                 obs["gpu_power"] = env._power_gpu(obs["prev_gpu_pct"] / 100, obs["gpu_util"])
-            # In the C runtime have_last stays zero during an explicit training pause.
-            x = build_features(obs, None if paused else prev, ref)
-            action = agent.act(x, greedy=True)
-            if online and rng.random() < cfg.eps_end:
+            is_paused = paused(step) if callable(paused) else paused
+            training = online is not None and not is_paused
+            x = build_features(obs, prev, ref)
+            if training and rng.random() < cfg.eps_end:
                 action = int(rng.integers(actions))
+            else:
+                action = agent.act(x, greedy=True)
             action, _, _ = shield.apply(action, obs)
-            if online and prev is not None:
+            if training and prev is not None:
                 # Python approximation of the C runtime, using the executed action.
                 reward = tracker.reward(prev, obs["prev_cpu_pct"], obs["prev_gpu_pct"], obs)
                 agent.replay.append((last_x, last_action, reward, x, False))
-                if len(agent.replay) >= cfg.batch and step % 4 == 0:
+                train_samples += 1
+                if len(agent.replay) >= cfg.batch and train_samples % learn_every == 0:
                     agent.learn(replacement=True)
-                    if step % cfg.target_sync == 0:
+                    if cfg.target_sync > 0 and train_samples % cfg.target_sync < learn_every:
                         agent.target.copy_from(agent.q)
             reversal = previous_pair == action and action != last_action
-            previous_pair, last_x, last_action, prev = last_action, x, action, obs
+            previous_pair, last_x, last_action = last_action, x, action
+            prev = None if is_paused else obs
             obs, r, _, info = env.step(action)
             temp = max(info["T_cpu"], info["T_gpu"])
             peak = max(peak, temp)

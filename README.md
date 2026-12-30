@@ -187,7 +187,9 @@ sh freqforge/build-ai.sh
 
 ### 4. 发布正式组件包
 
-使用已登录 GitHub CLI（`gh`）的维护者账号在 PowerShell 7 中运行：
+只维护 `main` 分支。推送 `main` 且改动 `VERSION`、`freqforge/**`、`freqmind/**` 或 `publish.py` 时，`.github/workflows/release.yml` 会自动编译 ARM64 运行时、跑单元测试与模型卡校验；若 `VERSION` 对应的 tag 尚未发布，工作流会自动调用 `publish.py --publish` 创建正式 Release 并上传 `FreqMind.zip` 与 `manifest.json`（已存在同名 Release 时幂等跳过）。也可在 GitHub Actions 页面手动运行 `Release FreqMind`。
+
+本地维护者也可使用已登录 GitHub CLI（`gh`）的维护者账号在干净的 `main`（已推送至远端）运行：
 
 ```powershell
 # 正式发布 FreqMind.zip（含策略、模型卡及 freqmindd 运行程序）与校验清单，随后触发模块更新
@@ -197,7 +199,7 @@ python publish.py --publish
 python publish.py
 ```
 
-- 如果云端模块工作流未启用，请把最新的 **JieTune 主分支**检出到本仓库的同级目录（与 `FreqMind` 同级），发布脚本会自动调用它的 `release.py`。
+- 发布后模块仓 `JieTune` 会自动感知新的正式模型 Release 并联动打包（每 15 分钟轮询兜底）。模块每次发版同时提供正式包与 `-log.zip` 采集包。
 - 发布前会强校验模型卡 `model_version` 以及 `policy.txt` / 源 NPZ 的 SHA-256；请勿覆盖既有 tag 或 Release 附件。
 
 ## ✅ 测试与校验
