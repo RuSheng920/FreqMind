@@ -35,7 +35,7 @@ if "--publish" not in sys.argv:
     print(manifest)
     sys.exit(0)
 commit = output("git","rev-parse","HEAD")
-if output("git","status","--porcelain") or output("git","ls-remote","origin","refs/heads/main").split()[0] != commit:
+if output("git","status","--porcelain") or output("gh","api","repos/"+repo+"/commits/main","--jq",".sha") != commit:
     sys.exit("Commit changes and push main before publishing")
 subprocess.run(["gh","release","create",tag,"-R",repo,"--target",commit,"--title",NAME+" "+tag,
                 "--notes", NOTES, *map(str,files),str(manifest)],check=True)
