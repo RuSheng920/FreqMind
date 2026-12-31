@@ -114,12 +114,12 @@ static int low_battery(DeviceContext c) {
     return c.charging == 0 && c.battery_pct >= 0 && c.battery_pct <= 15;
 }
 
-static int context_busy(DeviceContext c) {
+static int context_busy(const Cfg *cfg, DeviceContext c) {
     return c.mem_pressure >= 20 || c.io_pressure >= 20 || c.cpu_pressure >= 50 ||
-           c.battery_temp_decic >= 420 || (low_battery(c) && c.battery_pct <= 5);
+           c.battery_temp_decic >= cfg->battery_limit_decic || (low_battery(c) && c.battery_pct <= 5);
 }
 
-static int fine_cap(int base, int prev, int valid, float util, int count, float avg,
+static int fine_cap(const Cfg *cfg, int base, int prev, int valid, float util, int count, float avg,
                     int pressure, DeviceContext c, int switched) {
     int delta = 0;
     if (valid && count >= 4) {
@@ -130,13 +130,13 @@ static int fine_cap(int base, int prev, int valid, float util, int count, float 
     if (!switched && valid && pressure >= 15 && util >= 0.65f && delta < 3) delta = 3;
     if ((c.io_pressure >= 10 || c.mem_pressure >= 10) && delta > 0) delta = 0;
     if (low_battery(c) && delta > -3) delta = -3;
-    if (c.battery_temp_decic >= 420) delta = -6;
+    if (c.battery_temp_decic >= cfg->battery_limit_decic) delta = -6;
     if (delta > 6) delta = 6;
     if (delta < -6) delta = -6;
     int target = base + delta;
     if (valid && count >= 4 && !switched && abs(target - prev) <= 1 &&
         abs(prev - base) <= 6 && util < 0.97f && pressure < 15 &&
-        !low_battery(c) && !context_busy(c)) return prev;
+        !low_battery(c) && !context_busy(cfg, c)) return prev;
     return target;
 }
 
@@ -178,13 +178,13 @@ static int adaptive_action(const Cfg *cfg, State *st, const Net *net, const Obs 
     int hard = st->cooldown > 0 || temp >= cfg->temp_hard;
     shield_apply(cfg, st, o->cpu_temp, o->gpu_temp, idx, net, out, cpu, gpu);
     if (hard) return 0;
-    int soft = temp >= cfg->temp_soft || c.battery_temp_decic >= 420;
-    int cc = fine_cap(*cpu, pc, o->cpu_valid, o->cpu_util, p ? p->cpu_count : 0,
+    int soft = temp >= cfg->temp_soft || c.battery_temp_decic >= cfg->battery_limit_decic;
+    int cc = fine_cap(cfg, *cpu, pc, o->cpu_valid, o->cpu_util, p ? p->cpu_count : 0,
                       p ? p->cpu : 0, c.cpu_pressure, c, switched);
-    int gc = fine_cap(*gpu, pg, o->gpu_valid, o->gpu_util, p ? p->gpu_count : 0,
+    int gc = fine_cap(cfg, *gpu, pg, o->gpu_valid, o->gpu_util, p ? p->gpu_count : 0,
                       p ? p->gpu : 0, -1, c, switched);
-    if (!switched && o->cpu_temp_valid && temp < cfg->temp_soft - 5 &&
-        !context_busy(c) && !low_battery(c) && c.io_pressure < 10 && c.mem_pressure < 10) {
+    if (!switched && o->cpu_temp_valid && temp < cfg->assist_limit &&
+        !context_busy(cfg, c) && !low_battery(c) && c.io_pressure < 10 && c.mem_pressure < 10) {
         if (o->cpu_valid) {
             cc = load_feedback(cc, pc, o->cpu_util, c.cpu_pressure);
             /* A single busy core can look idle in the all-CPU average.
@@ -204,7 +204,7 @@ static int adaptive_action(const Cfg *cfg, State *st, const Net *net, const Obs 
     st->prev_gpu = *gpu = bound_cap(gc, pg, net->gpu_levels[0],
         soft ? cfg->soft_gpu : net->gpu_levels[net->n_gpu - 1], cfg->max_switch);
     *out = encode_action(net, *cpu, *gpu);
-    return !switched && !soft && !context_busy(c) && c.cpu_pressure < 15 &&
+    return !switched && !soft && !context_busy(cfg, c) && c.cpu_pressure < 15 &&
            o->cpu_valid && o->gpu_valid && o->busiest_core < .80f &&
            o->cpu_util < 0.25f && o->gpu_util < 0.2f &&
            (low_battery(c) || (p && p->cpu_count >= 4 && p->gpu_count >= 4 &&

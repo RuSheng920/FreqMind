@@ -96,10 +96,15 @@ static int dc_mem_fallback(const char *root) {
     return pressure > 0 ? (int)pressure : 0;
 }
 
+/* Deci-degrees. Keep readings above the highest configurable wall observable. */
+static int dc_battery_temp(const char *root) {
+    return dc_integer(root, "/sys/class/power_supply/battery/temp", -400, 2000);
+}
+
 static DeviceContext device_context_read(const char *root) {
     DeviceContext ctx;
     ctx.battery_pct = dc_integer(root, "/sys/class/power_supply/battery/capacity", 0, 100);
-    ctx.battery_temp_decic = dc_integer(root, "/sys/class/power_supply/battery/temp", -400, 1000);
+    ctx.battery_temp_decic = dc_battery_temp(root);
     ctx.charging = -1;
     char status[64];
     if (dc_scalar(root, "/sys/class/power_supply/battery/status", status, sizeof status)) {

@@ -39,6 +39,10 @@ int main(void) {
     fixture("fixture/proc/meminfo", "MemTotal:  1000 kB\nMemAvailable: 100 kB\n");
     DeviceContext ctx = device_context_read("fixture");
     assert(ctx.battery_pct == 87 && ctx.battery_temp_decic == 415 && ctx.charging == 1);
+    fixture("fixture/sys/class/power_supply/battery/temp", "1200\n");
+    assert(dc_battery_temp("fixture") == 1200);
+    fixture("fixture/sys/class/power_supply/battery/temp", "1210\n");
+    assert(dc_battery_temp("fixture") == 1210);
     assert(ctx.mem_pressure == 8 && ctx.io_pressure == 100 && ctx.cpu_pressure == 0);
 
     fixture("fixture/proc/pressure/memory", "full avg10=33.4\n");

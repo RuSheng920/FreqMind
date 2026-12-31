@@ -105,6 +105,13 @@ python -m freqmind.trace trace.log --candidate "$env:TEMP/freqmind-candidate.npz
 | `FREQFORGE_APP` | 传入**有效包名**时启用该应用的独立记录；显式传入空值或非法值时**只推理不学习**；完全省略时保持与旧版守护进程兼容的**共享训练**模式 |
 | `state/ai/profiles.bin` | 应用记录存储文件（位于模块目录下），使用包名的 **64 位散列**作为索引，最多保留 **256 个应用**（每个应用有 4 类负载画像），满时替换最久未更新的一项（散列可通过枚举已安装包名匹配回具体应用） |
 | `FREQFORGE_HINTS=1` | 开启后，`freqmindd step` 在输出的 CPU、GPU 百分比之后**追加本轮建议延长轮询的秒数**（对应 `ai status` 的 `extra_delay`） |
+| `FREQFORGE_TRAIN_TEMP_C` | 训练温控墙 40–120°C，默认 80°C。设为 `off` 时芯片温度与冷却不再暂停学习，电池与系统压力保护仍生效 |
+| `FREQFORGE_SOFT_C` / `FREQFORGE_HARD_C` | 软限频 40–120°C、硬降档 41–120°C。软阈值须低于硬阈值，两者同为 120°C 时硬降档优先。固定模式使用自定义值，AI 模式取自定义值与模型保护阈值中的较低值 |
+| `FREQFORGE_BATTERY_C` / `FREQFORGE_ASSIST_C` | 电池保护 30–120°C，调高会延迟保护。AI 负载反馈与探索截止 35–120°C，最迟在实际软限频时触发 |
+| `freqmindd thermal` | 固定模式只读温区和电池，输出 `级别:连续过热次数:剩余冷却步数`，不加载模型、不写训练状态 |
+| `FREQFORGE_THERMAL_STATE` | 守护进程在自定义温控下跨模式传入 `连续过热次数:剩余冷却步数`，首次可为空。配合 `FREQFORGE_HINTS=1` 时，`step` 在延长秒数之后、调试字段之前追加与 `thermal` 相同的单个字段 |
+
+`freqmindd status` 用 `thermal_supported=1` 标记接口支持。运行时设置不改动模型卡或导出的策略。芯片温度取最高有效读数，缺失温度的模型输入占位值不会触发温控墙。
 
 ## 🛡 安全层约束
 

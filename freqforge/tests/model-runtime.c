@@ -30,7 +30,7 @@ static void test_adaptive(const Net *net, Cfg cfg, const char *snapshot) {
     adaptive_action(&cfg, &st, net, &obs, ctx, busy, 1, idx, &out, &cpu, &gpu);
     assert(cpu == 66 && gpu == 71 && out == idx);
     ctx.io_pressure = 22;
-    assert(context_busy(ctx));
+    assert(context_busy(&cfg, ctx));
     adaptive_action(&cfg, &st, net, &obs, ctx, busy, 0, idx, &out, &cpu, &gpu);
     assert(cpu == 60 && gpu == 65);
     ctx.io_pressure = 0;
@@ -44,7 +44,7 @@ static void test_adaptive(const Net *net, Cfg cfg, const char *snapshot) {
     idx = encode_action(net, 100, 100);
     ctx.battery_temp_decic = 420;
     adaptive_action(&cfg, &st, net, &obs, ctx, busy, 0, idx, &out, &cpu, &gpu);
-    assert(cpu <= 75 && gpu <= 70 && context_busy(ctx));
+    assert(cpu <= 75 && gpu <= 70 && context_busy(&cfg, ctx));
     ctx.battery_temp_decic = 350;
     obs.cpu_util = obs.gpu_util = 1;
     for (int i = 0; i < 12; i++) {

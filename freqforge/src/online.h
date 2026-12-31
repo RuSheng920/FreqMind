@@ -1,3 +1,11 @@
+/* Applies only to training. Never change the policy's shield or reward thresholds. */
+static int training_too_hot(const State *st, const Obs *o) {
+    const char *value = getenv("FREQFORGE_TRAIN_TEMP_C");
+    if (value && !strcmp(value, "off")) return 0;
+    int limit = temperature_setting(value, 40, 80);
+    return st->cooldown > 0 || fmaxf(o->cpu_temp, o->gpu_temp) >= limit;
+}
+
 /* No exploration on the first frame, on a low battery or near a thermal limit.
  * Device rates in policy.txt are reference values, not progress counters. */
 static void schedule_rates(Cfg *cfg, State *st, const Profile *p, const Obs *o, DeviceContext ctx) {
@@ -7,8 +15,8 @@ static void schedule_rates(Cfg *cfg, State *st, const Profile *p, const Obs *o, 
     int change = seen >= 16 && mismatch >= 25;
     float factor = seen < 32 || change ? 1.f : seen < 256 ? .5f : .25f;
     cfg->lr = cfg->learn ? fminf(4e-6f, cfg->lr * factor) : 0;
-    cfg->eps = cfg->learn && st->have_last && !low_battery(ctx) &&
-               fmaxf(o->cpu_temp, o->gpu_temp) < cfg->temp_soft - 5 ?
+    cfg->eps = cfg->learn && st->have_last && !st->cooldown && !low_battery(ctx) &&
+               fmaxf(o->cpu_temp, o->gpu_temp) < cfg->assist_limit ?
                fminf(.01f, cfg->eps * factor) : 0;
     st->active_lr = cfg->lr;
     st->active_eps = cfg->eps;

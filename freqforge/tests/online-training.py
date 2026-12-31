@@ -22,11 +22,23 @@ class OnlineTraining(unittest.TestCase):
         self.live = self.state / "live.bin"
         self.replay = self.state / "replay.bin"
 
-    def command(self, action, train=True, new_session=False, app=None, hints=False, debug=None, obs="45,35,48", busy=False):
+    def command(self, action, train=True, new_session=False, app=None, hints=False, debug=None,
+                obs="45,35,48", busy=False, train_temp=None, walls=None, counters=None, battery=None):
         env = dict(os.environ, FREQFORGE_MODDIR=str(self.root), FREQFORGE_TRAIN=str(int(train)))
         for key in ("FREQFORGE_NEW_SESSION", "FREQFORGE_APP", "FREQFORGE_HINTS", "FREQFORGE_DEBUG"):
             env.pop(key, None)
         env["FM_TEST_OBS"] = obs
+        env.pop("FREQFORGE_TRAIN_TEMP_C", None)
+        if train_temp is not None:
+            env["FREQFORGE_TRAIN_TEMP_C"] = train_temp
+        for key, value in zip(("SOFT_C", "HARD_C", "BATTERY_C", "ASSIST_C"), walls or (None,) * 4):
+            env.pop("FREQFORGE_" + key, None)
+            if value is not None:
+                env["FREQFORGE_" + key] = str(value)
+        for key, value in (("FREQFORGE_THERMAL_STATE", counters), ("FM_TEST_BATTERY", battery)):
+            env.pop(key, None)
+            if value is not None:
+                env[key] = str(value)
         env.pop("FM_TEST_SENSORS", None)
         if (self.root / "sensors").is_dir():
             env["FM_TEST_SENSORS"] = str(self.root / "sensors")
@@ -148,6 +160,115 @@ class OnlineTraining(unittest.TestCase):
 
     def read_status(self):
         return dict(row.split("=") for row in self.command("status").splitlines())
+
+    def test_training_temperature_limit(self):
+        for value in (None, "", "39", "121", "080", "0", "81x", "off "):
+            self.command("step", obs="45,35,80", train_temp=value)
+            self.assertEqual(self.read_status()["train_reason"], "thermal", value)
+        self.assertEqual(self.read_status()["thermal_supported"], "1")
+        for temp, reason, count in [(69, "session", 0), (69, "active", 1),
+                                    (70, "thermal", 1), (69, "session", 1), (69, "active", 2)]:
+            self.command("step", obs=f"45,35,{temp}", train_temp="70")
+            s = self.read_status()
+            self.assertEqual((s["train_reason"], int(s["train_samples"])), (reason, count))
+        self.command("step", obs="99,99,85", train_temp="86")
+        s = self.read_status()
+        self.assertEqual(s["train_reason"], "active")
+        self.assertLessEqual(int(s["prev_cpu"]), 75)
+        self.assertLessEqual(int(s["prev_gpu"]), 70)
+        self.assertEqual(float(s["active_eps_pct"]), 0)
+
+    def test_thermal_override_preserves_shield_and_other_guards(self):
+        for _ in range(17):
+            self.command("step", obs="99,99,84", train_temp="off")
+        self.status(17, 16, 1)
+        for _ in range(3):
+            self.assertEqual(self.command("step", obs="99,99,92", train_temp="off").strip(), "30 30")
+        self.assertEqual(self.read_status()["train_reason"], "active")
+        self.assertEqual(self.command("step", train_temp="off").strip(), "30 30")
+        self.assertEqual(float(self.read_status()["active_eps_pct"]), 0)
+        self.command("step", train_temp="92")
+        self.assertEqual(self.read_status()["train_reason"], "thermal")
+        for kwargs, reason in [({"busy": True}, "context"), ({"train": False}, "off"),
+                               ({"obs": "45,35,-1"}, "telemetry")]:
+            self.command("step", train_temp="off", **kwargs)
+            self.assertEqual(self.read_status()["train_reason"], reason)
+
+    def test_global_walls_without_training(self):
+        walls = (65, 76, 38, 55)
+        def decide(temp, battery=300, counters="", limits=walls):
+            cpu, gpu, _, state = self.command("step", train=False, hints=True, obs=f"99,99,{temp}",
+                                              walls=limits, counters=counters, battery=battery).split()
+            return int(cpu), int(gpu), state
+        self.assertEqual(decide(64, 379)[2], "normal:0:0")
+        for temp, battery, reason in [(65, 379, "soft"), (64, 380, "battery")]:
+            cpu, gpu, state = decide(temp, battery)
+            self.assertEqual(state, reason + ":0:0")
+            self.assertLessEqual(cpu, 75)
+            self.assertLessEqual(gpu, 70)
+        self.assertEqual(decide(76), (30, 30, "hard:1:0"))
+        self.assertEqual(decide(76, counters="2:0"), (30, 30, "hard:0:9"))
+        self.assertEqual(decide(50, counters="0:1"), (30, 30, "hard:0:0"))
+        self.assertEqual(decide(92, limits=(90, 99, 50, 89))[:2], (30, 30))
+        self.assertEqual(self.read_status()["train_samples"], "0")
+
+    def test_temperature_fallback_does_not_trip_a_low_wall(self):
+        result = self.command("step", hints=True, counters="", obs="99,99,-1", walls=(40, 41, 42, 35))
+        self.assertEqual(result.split()[3], "unknown:0:0")
+        s = self.read_status()
+        self.assertEqual((s["train_reason"], s["hot_streak"]), ("telemetry", "0"))
+
+    def test_fixed_mode_thermal_probe(self):
+        root = self.root / "sensors"
+        zone = root / "thermal_zone0"
+        zone.mkdir(parents=True)
+        (zone / "type").write_text("GPU")
+        def probe(temp, counters="", battery=300):
+            (zone / "temp").write_text(str(temp))
+            return self.command("thermal", walls=(64, 78, 37, 55), counters=counters, battery=battery).strip()
+        self.assertEqual(probe("invalid"), "unknown:0:0")
+        self.assertEqual(probe(63999), "normal:0:0")
+        self.assertEqual(probe(64000), "soft:0:0")
+        self.assertEqual(probe(78000, "2:0"), "hard:0:9")
+        self.assertEqual(probe(50000, "0:9"), "hard:0:8")
+        self.assertEqual(probe(50000, battery=370), "battery:0:0")
+        self.assertFalse(self.state.exists())
+
+    def test_three_digit_walls(self):
+        zone = self.root / "sensors" / "thermal_zone0"
+        zone.mkdir(parents=True)
+        (zone / "type").write_text("cpu")
+        def probe(temp, walls, battery=300):
+            (zone / "temp").write_text(str(temp * 1000))
+            return self.command("thermal", walls=walls, battery=battery).split(":")[0]
+        high = (119, 120, 120, 120)
+        self.assertEqual(probe(118, high), "normal")
+        self.assertEqual(probe(119, high), "soft")
+        self.assertEqual(probe(120, high), "hard")
+        self.assertEqual(probe(121, high), "hard")
+        self.assertEqual(probe(119, (120,) * 4, 1199), "normal")
+        self.assertEqual(probe(120, (120,) * 4), "hard")
+        self.assertEqual(probe(50, high, 1200), "battery")
+        self.assertEqual(probe(92, (121,) * 4), "hard")
+        self.assertEqual(probe(50, (121,) * 4, 420), "battery")
+
+    def test_ai_shield_and_three_digit_training_wall(self):
+        for temp, reason in [(119, "session"), (120, "thermal")]:
+            out = self.command("step", obs=f"85,85,{temp}", train_temp="120", walls=(120,) * 4)
+            self.assertEqual(out.strip(), "30 30")
+            self.assertEqual(self.read_status()["train_reason"], reason)
+        for temp in (70, 78, 80):
+            self.command("step", obs=f"80,80,{temp}", train_temp="120", walls=(120,) * 4)
+            self.assertEqual(float(self.read_status()["active_eps_pct"]) > 0, temp == 78)
+
+    def test_custom_battery_and_assist(self):
+        walls = (65, 76, 38, 55)
+        for temp in (50, 54, 55):
+            self.command("step", obs=f"70,70,{temp}", walls=walls)
+            status = self.read_status()
+            self.assertEqual(float(status["active_eps_pct"]) > 0, temp == 54)
+        self.command("step", walls=walls, battery=380, train_temp="off")
+        self.assertEqual(self.read_status()["train_reason"], "context")
 
     def test_invalid_telemetry_breaks_both_edges(self):
         app = "com.example.invalid"

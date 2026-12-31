@@ -9,6 +9,7 @@
  * 子命令：
  *   step            执行一步：打印 "cpu_pct gpu_pct"（供 freqforge 捕获）
  *   status          打印当前状态
+ *   thermal         固定模式只读温度与冷却决策，不加载模型或写训练状态
  *   reset           清空在线状态（保留 ai/policy.txt）
  *   selftest [N]    合成遥测跑 N 步，不碰 sysfs（host 上验证用）
  *
@@ -46,6 +47,7 @@ typedef struct {
     float lr, gamma, eps;
     int batch, target_sync;
     float temp_soft, temp_hard;
+    int battery_limit_decic, assist_limit;
     int soft_cpu, soft_gpu, min_cpu, min_gpu, max_switch;
     float w_perf, w_energy, w_lat, w_thermal, w_switch;
     int learn, learn_every, replay_size;
@@ -55,6 +57,7 @@ static void cfg_defaults(Cfg *c) {
     c->lr = 0.000002f; c->gamma = 0.35f; c->eps = 0.005f;
     c->batch = 16; c->target_sync = 200;
     c->temp_soft = 80.0f; c->temp_hard = 92.0f;
+    c->battery_limit_decic = 420; c->assist_limit = 75;
     c->soft_cpu = 75; c->soft_gpu = 70;
     c->min_cpu = 25; c->min_gpu = 25; c->max_switch = 60;
     c->w_perf = 1.0f; c->w_energy = 1.0f; c->w_lat = 0.4f;
@@ -459,23 +462,51 @@ static int encode_action(const Net *net, int cpu, int gpu) {
     return ci * net->n_gpu + gi;
 }
 
+static int temperature_setting(const char *value, int lo, int fallback) {
+    if (!value || value[0] == '0') return fallback;
+    size_t length = strlen(value);
+    if ((length != 2 && length != 3) || strspn(value, "0123456789") != length) return fallback;
+    int temp = atoi(value);
+    return temp >= lo && temp <= 120 ? temp : fallback;
+}
+
+/* Fixed modes use the requested walls. In AI mode the policy shield still
+ * takes precedence if it would reduce frequency earlier. */
+static void thermal_config(Cfg *cfg, State *st, int use_policy) {
+    int soft = temperature_setting(getenv("FREQFORGE_SOFT_C"), 40, 80);
+    int hard = temperature_setting(getenv("FREQFORGE_HARD_C"), 41, 92);
+    if (soft < hard || (soft == 120 && hard == 120)) {
+        cfg->temp_soft = use_policy ? fminf(cfg->temp_soft, soft) : soft;
+        cfg->temp_hard = use_policy ? fminf(cfg->temp_hard, hard) : hard;
+    }
+    cfg->battery_limit_decic = temperature_setting(getenv("FREQFORGE_BATTERY_C"), 30, 42) * 10;
+    cfg->assist_limit = temperature_setting(getenv("FREQFORGE_ASSIST_C"), 35, 75);
+    if (cfg->assist_limit > cfg->temp_soft) cfg->assist_limit = (int)cfg->temp_soft;
+    const char *counters = getenv("FREQFORGE_THERMAL_STATE");
+    if (counters && strlen(counters) == 3 && counters[1] == ':' &&
+        counters[0] >= '0' && counters[0] <= '2' && counters[2] >= '0' && counters[2] <= '9') {
+        st->hot_streak = counters[0] - '0';
+        st->cooldown = counters[2] - '0';
+    }
+}
+
+static int thermal_hard(const Cfg *cfg, State *st, float temp) {
+    if (temp >= cfg->temp_hard) st->hot_streak++; else st->hot_streak = 0;
+    if (st->hot_streak >= 3) { st->cooldown = 10; st->hot_streak = 0; }
+    if (st->cooldown > 0) {
+        st->cooldown--;
+        return 1;
+    }
+    return temp >= cfg->temp_hard;
+}
+
 static void shield_apply(const Cfg *cfg, State *st, float cpu_temp, float gpu_temp,
                          int action_idx, const Net *net, int *out_idx, int *out_cpu, int *out_gpu) {
     int cpu, gpu;
     decode_action(net, action_idx, &cpu, &gpu);
-    float temp = cpu_temp > gpu_temp ? cpu_temp : gpu_temp;
-
-    if (temp >= cfg->temp_hard) st->hot_streak++; else st->hot_streak = 0;
-    if (st->hot_streak >= 3) { st->cooldown = 10; st->hot_streak = 0; }
-
-    int hard = 0;
-    if (st->cooldown > 0) {
-        st->cooldown--;
-        hard = 1;
-        if (cpu > cfg->min_cpu) cpu = cfg->min_cpu;
-        if (gpu > cfg->min_gpu) gpu = cfg->min_gpu;
-    } else if (temp >= cfg->temp_hard) {
-        hard = 1;
+    float temp = fmaxf(cpu_temp, gpu_temp);
+    int hard = thermal_hard(cfg, st, temp);
+    if (hard) {
         if (cpu > cfg->min_cpu) cpu = cfg->min_cpu;
         if (gpu > cfg->min_gpu) gpu = cfg->min_gpu;
     } else if (temp >= cfg->temp_soft) {
@@ -1048,6 +1079,37 @@ static int run_selftest(const Paths *p, int n) {
 
 #include "online.h"
 
+/* The 45°C fallback is a model input only. A missing sensor cannot trip a low wall. */
+static float measured_peak(const Obs *o) {
+    return fmaxf(o->cpu_temp_valid ? o->cpu_temp : -1, o->gpu_temp_valid ? o->gpu_temp : -1);
+}
+
+static const char *thermal_level(const Cfg *cfg, const State *st, float temp, int battery) {
+    if (temp >= cfg->temp_hard || st->cooldown > 0) return "hard";
+    if (battery >= cfg->battery_limit_decic) return "battery";
+    if (temp >= cfg->temp_soft) return "soft";
+    return temp < 0 ? "unknown" : "normal";
+}
+
+static int cmd_thermal(void) {
+    Cfg cfg; cfg_defaults(&cfg);
+    State st; state_defaults(&st);
+    thermal_config(&cfg, &st, 0);
+    Obs obs = {0};
+    const char *root = "/sys/class/thermal";
+    int battery = dc_battery_temp("");
+#ifdef FREQMIND_TEST_OBS
+    if (getenv("FM_TEST_SENSORS")) root = getenv("FM_TEST_SENSORS");
+    if (getenv("FM_TEST_BATTERY")) battery = atoi(getenv("FM_TEST_BATTERY"));
+#endif
+    read_temperatures(root, &obs);
+    float peak = measured_peak(&obs);
+    const char *level = thermal_level(&cfg, &st, peak, battery);
+    thermal_hard(&cfg, &st, peak);
+    printf("%s:%d:%d\n", level, st.hot_streak, st.cooldown);
+    return 0;
+}
+
 static int cmd_step(const Paths *p) {
     if (access(p->state_dir, F_OK) != 0) mkdir_p(p->state_dir);
     Net net, target;
@@ -1056,6 +1118,7 @@ static int cmd_step(const Paths *p) {
     if (rc != 0) { fprintf(stderr, "freqmindd: load policy failed rc=%d\n", rc); return 2; }
     State st; state_defaults(&st);
     state_load(p->statef, &st);
+    thermal_config(&cfg, &st, 1);
     int recovered = 0;
     if (!net.adam_t && !access(p->live, F_OK)) {
         if (!restore_checked(p, &net, &target, &st)) return 3;
@@ -1073,10 +1136,12 @@ static int cmd_step(const Paths *p) {
 #ifdef FREQMIND_TEST_OBS
     if (getenv("FM_TEST_OBS")) {
         ctx = (DeviceContext){80, 300, 0, 0, 0, 0};
+        if (getenv("FM_TEST_BATTERY")) ctx.battery_temp_decic = atoi(getenv("FM_TEST_BATTERY"));
         if (getenv("FM_TEST_BUSY")) ctx.io_pressure = 25;
     }
 #endif
-    st.deferred = context_busy(ctx);
+    const char *level = thermal_level(&cfg, &st, measured_peak(&obs), ctx.battery_temp_decic);
+    st.deferred = context_busy(&cfg, ctx);
     int valid = obs.cpu_valid && obs.gpu_valid && obs.cpu_temp_valid;
     st.scene = valid ? workload(obs.cpu_util * obs.prev_cpu_pct / 100.f,
                                 obs.gpu_util * obs.prev_gpu_pct / 100.f) : -1;
@@ -1093,8 +1158,8 @@ static int cmd_step(const Paths *p) {
     else if (package && !app) reason = "app";
     else if (recovered) reason = "rollback";
     else if (st.deferred) reason = "context";
-    else if (st.cooldown || fmaxf(obs.cpu_temp, obs.gpu_temp) >= cfg.temp_soft) reason = "thermal";
     else if (!valid) { reason = "telemetry"; st.invalid_samples++; }
+    else if (training_too_hot(&st, &obs)) reason = "thermal";
     if (reason) st.have_last = 0;
     cfg.learn = !reason;
     strcpy(st.train_reason, reason ? reason : st.have_last ? "active" : "session");
@@ -1140,6 +1205,8 @@ static int cmd_step(const Paths *p) {
     int oidx, oc, og;
     int cap_before_c = st.prev_cpu, cap_before_g = st.prev_gpu;
     st.profile_samples = profile ? profile->samples : 0;
+    if (!obs.cpu_temp_valid) obs.cpu_temp = -1;
+    if (!obs.gpu_temp_valid) obs.gpu_temp = -1;
     st.extra_delay = adaptive_action(&cfg, &st, &net, &obs, ctx, profile, switched,
                                      idx, &oidx, &oc, &og);
 
@@ -1158,6 +1225,8 @@ static int cmd_step(const Paths *p) {
     printf("%d %d", oc, og);
     if (hints && !strcmp(hints, "1")) {
         printf(" %d", st.extra_delay);
+        if (getenv("FREQFORGE_THERMAL_STATE"))
+            printf(" %s:%d:%d", level, st.hot_streak, st.cooldown);
         const char *debug = getenv("FREQFORGE_DEBUG");
         if (debug && !strcmp(debug, "1")) {
             int raw_cpu, raw_gpu;
@@ -1198,6 +1267,7 @@ static int cmd_status(const Paths *p) {
     State st; state_defaults(&st);
     state_load(p->statef, &st);
     int rn = online_status(p, &st, &cfg);
+    puts("thermal_supported=1");
     printf("batch=%d\nreplay_capacity=%d\nlearn_every=%d\n", cfg.batch, cfg.replay_size, cfg.learn_every);
     printf("profile_samples=%d\nextra_delay=%d\ncontext_deferred=%d\n",
            st.profile_samples, st.extra_delay, st.deferred);
@@ -1235,7 +1305,7 @@ static int cmd_reset(const Paths *p) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "freqmindd <step|status|reset|selftest [N]>  [FREQFORGE_MODDIR=...]\n");
+    fprintf(stderr, "freqmindd <step|status|thermal|reset|selftest [N]>  [FREQFORGE_MODDIR=...]\n");
 }
 
 int main(int argc, char **argv) {
@@ -1264,6 +1334,7 @@ int main(int argc, char **argv) {
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
 
     if (!strcmp(argv[1], "step")) return cmd_step(&p);
+    if (!strcmp(argv[1], "thermal")) return cmd_thermal();
     if (!strcmp(argv[1], "status")) return cmd_status(&p);
     if (!strcmp(argv[1], "reset")) return cmd_reset(&p);
     if (!strcmp(argv[1], "q")) return cmd_q(&p, argc - 2, argv + 2);
