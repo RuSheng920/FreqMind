@@ -155,6 +155,18 @@ static int load_feedback(int target, int prev, float util, int pressure) {
     else if (util >= .90f && floor < prev) floor = prev;
     /* Avoid alternating between adjacent actions at a stable load. */
     if (pressure < 15 && util >= .80f && util <= .90f && target > prev) return prev;
+    /* When load is measurable, aim for 15% headroom on a downshift.
+     * Add at most six points to the old floor and never turn a downshift
+     * into a boost. Leave saturation and CPU pressure to the fast path. */
+    if (pressure < 15 && util >= .65f && util < .98f) {
+        int balanced = (int)roundf(util * prev / .85f);
+        if (target < prev && floor < prev) {
+            int hold = balanced < prev ? balanced : prev;
+            floor = hold < floor + 6 ? hold : floor + 6;
+        }
+        /* A small rise just below saturation need not cost a whole level. */
+        if (target > prev && util > .90f && target > balanced) target = balanced;
+    }
     return target < floor ? floor : target;
 }
 

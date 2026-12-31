@@ -66,6 +66,21 @@ static void test_adaptive(const Net *net, Cfg cfg, const char *snapshot) {
 }
 
 static void test_load_guards(const Net *net, Cfg cfg) {
+    /* A short dip after boosting should not immediately undo the boost. */
+    assert(load_feedback(82, 92, 79.f / 92, -1) == 88);
+    assert(load_feedback(50, 30, 29.f / 30, -1) == 34);
+    assert(load_feedback(50, 30, .98f, -1) == 55);
+    assert(load_feedback(50, 30, .95f, 15) == 50);
+    assert(load_feedback(30, 92, .20f, -1) == 30);
+    for (int prev = 30; prev <= 100; ++prev) {
+        for (int pct = 65; pct <= 90; ++pct) {
+            float u = pct / 100.f;
+            int before = (int)roundf(prev * u / .96f);
+            if (u >= .90f) before = prev;
+            int after = load_feedback(30, prev, u, -1);
+            assert(after >= before && after <= prev && after <= (before < 30 ? 30 : before) + 6);
+        }
+    }
     DeviceContext ctx = {80, 300, 0, 0, 0, 0};
     Obs obs = {.cpu_valid=1, .gpu_valid=1, .cpu_temp_valid=1, .gpu_temp_valid=1,
                .cpu_util=1, .gpu_util=1, .busiest_core=1, .cpu_temp=52, .gpu_temp=52};
