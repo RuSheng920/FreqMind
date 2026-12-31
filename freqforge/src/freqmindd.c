@@ -34,6 +34,7 @@
 #define MAX_HIDDEN 128
 #define MAX_ACTIONS 64
 #define MAX_LEVELS 16
+#define MAX_CORES 16
 #define MAX_REPLAY 512
 #define SCENES 4
 #define ARCHIVE_PER_SCENE 1024
@@ -72,6 +73,7 @@ typedef struct {
 
 typedef struct {
     float cpu_util, gpu_util, cpu_temp, gpu_temp;
+    float busiest_core;
     float cpu_freq_ratio, gpu_freq_ratio, gpu_mem_ratio;
     float cpu_power, gpu_power;
     int prev_cpu_pct, prev_gpu_pct;
@@ -86,6 +88,7 @@ typedef struct {
     float last_x[FEAT_DIM];
     float p_util_c, p_util_g;
     double stat_total, stat_idle;
+    double core_total[MAX_CORES], core_idle[MAX_CORES];
     unsigned long long app;
     int profile_samples, extra_delay, deferred;
     int invalid_samples, scene, explorations, rollbacks, policy_diff, policy_checks;
@@ -550,32 +553,80 @@ static int read_long_file(const char *path, long *out) {
     return 0;
 }
 
-static float read_temp_zone(const char *want) {
-    DIR *d = opendir("/sys/class/thermal");
-    if (!d) return -1.0f;
+/* A cool SoC sensor must not mask a hot CPU cluster or a second GPU zone. */
+static void read_temperatures(const char *root, Obs *o) {
+    DIR *d = opendir(root);
     struct dirent *e;
-    float found = -1.0f;
-    while ((e = readdir(d))) {
+    float ct = -1, gt = -1;
+    while (d && (e = readdir(d))) {
         if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
-        char p[300];
-        snprintf(p, sizeof p, "/sys/class/thermal/%s/type", e->d_name);
-        FILE *f = fopen(p, "r");
-        if (!f) continue;
-        char type[128] = {0};
-        if (!fgets(type, sizeof type, f)) { fclose(f); continue; }
-        fclose(f);
+        char node[300], type[128];
+        snprintf(node, sizeof node, "/%s/type", e->d_name);
+        if (!dc_scalar(root, node, type, sizeof type)) continue;
         for (char *c = type; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 'a' - 'A';
-        if (!strstr(type, want)) continue;
-        snprintf(p, sizeof p, "/sys/class/thermal/%s/temp", e->d_name);
-        long v;
-        if (read_long_file(p, &v) != 0) continue;
-        float t = v > 1000 ? (float)v / 1000.0f : (float)v;
-        if (!(t > 0 && t <= 200)) continue;
-        found = t;
-        break;
+        int gpu = strstr(type, "gpu") != NULL;
+        if (!gpu && !strstr(type, "cpu") && !strstr(type, "soc")) continue;
+        if (strstr(type, "batt")) continue;
+        snprintf(node, sizeof node, "/%s/temp", e->d_name);
+        int v = dc_integer(root, node, 1, 200000);
+        if (v < 1 || (v > 200 && v <= 1000)) continue;
+        float t = v > 1000 ? v / 1000.f : (float)v;
+        if (gpu) gt = fmaxf(gt, t);
+        else ct = fmaxf(ct, t);
     }
-    closedir(d);
-    return found;
+    if (d) closedir(d);
+    o->cpu_temp_valid = ct > 0;
+    o->gpu_temp_valid = gt > 0;
+    o->cpu_temp = o->cpu_temp_valid ? ct : 45.f;
+    o->gpu_temp = o->gpu_temp_valid ? gt : o->cpu_temp;
+}
+
+/* The first eight fields exclude guest time already counted by user/nice. */
+static int cpu_ticks(const char *row, double *total, double *idle, float *util) {
+    double sum = 0, inactive = 0;
+    *util = 0;
+    for (int i = 0; i < 8; ++i) {
+        row += strspn(row, " \t");
+        if (!*row && i >= 4) break;
+        char *end;
+        errno = 0;
+        unsigned long long ticks = strtoull(row, &end, 10);
+        if (errno || *row < '0' || *row > '9' || (*end && *end != ' ' && *end != '\t')) {
+            *total = *idle = 0;
+            return 0;
+        }
+        sum += ticks;
+        if (i == 3 || i == 4) inactive += ticks;
+        row = end;
+    }
+    double dt = sum - *total, di = inactive - *idle;
+    int valid = *total > 0 && dt > 0 && di >= 0 && di <= dt;
+    *total = sum;
+    *idle = inactive;
+    *util = valid ? (float)(1 - di / dt) : 0;
+    return valid;
+}
+
+static void read_cpu_usage(FILE *f, State *st, Obs *o) {
+    char line[512];
+    unsigned seen = 0;
+    o->cpu_util = o->busiest_core = 0;
+    if (!f || !dc_line(f, line, sizeof line) || strncmp(line, "cpu ", 4)) {
+        st->stat_total = st->stat_idle = 0;
+        f = NULL;
+    }
+    o->cpu_valid = f && cpu_ticks(line + 4, &st->stat_total, &st->stat_idle, &o->cpu_util);
+    while (f && dc_line(f, line, sizeof line) && !strncmp(line, "cpu", 3)) {
+        char *end;
+        long i = strtol(line + 3, &end, 10);
+        if (end == line + 3 || *end != ' ' || i < 0 || i >= MAX_CORES) continue;
+        float util;
+        if (cpu_ticks(end, &st->core_total[i], &st->core_idle[i], &util))
+            o->busiest_core = fmaxf(o->busiest_core, util);
+        seen |= 1u << i;
+    }
+    for (int i = 0; i < MAX_CORES; ++i)
+        if (!(seen & (1u << i))) st->core_total[i] = st->core_idle[i] = 0;
 }
 
 static float read_cpu_freq_ratio(void) {
@@ -671,6 +722,13 @@ static void sample_obs(State *st, Obs *o) {
         o->cpu_util = o->cpu_valid ? cpu * .01f : 0;
         o->gpu_util = o->gpu_valid ? gpu * .01f : 0;
         o->cpu_temp = o->gpu_temp = o->cpu_temp_valid ? temp : 45;
+        const char *root = getenv("FM_TEST_SENSORS");
+        if (root) {
+            FILE *stat = dc_open(root, "/stat");
+            read_cpu_usage(stat, st, o);
+            if (stat) fclose(stat);
+            read_temperatures(root, o);
+        }
         o->prev_cpu_pct = st->prev_cpu; o->prev_gpu_pct = st->prev_gpu;
         o->cpu_freq_ratio = st->prev_cpu * .01f; o->gpu_freq_ratio = st->prev_gpu * .01f;
         o->cpu_power = est_power_cpu(o->cpu_freq_ratio, o->cpu_util);
@@ -678,38 +736,10 @@ static void sample_obs(State *st, Obs *o) {
         return;
     }
 #endif
-    double total = 0.0, idle = 0.0;
     FILE *f = fopen("/proc/stat", "r");
-    if (f) {
-        char line[512];
-        if (fgets(line, sizeof line, f)) {
-            char *p = line;
-            while (*p && *p != ' ') p++;
-            double vals[10];
-            int k = 0;
-            char *tok = strtok(p, " \t\n");
-            while (tok && k < 10) { vals[k++] = atof(tok); tok = strtok(NULL, " \t\n"); }
-            for (int i = 0; i < k; i++) total += vals[i];
-            idle = (k > 3 ? vals[3] : 0.0) + (k > 4 ? vals[4] : 0.0);
-        }
-        fclose(f);
-    }
-    double dt = total - st->stat_total, di = idle - st->stat_idle;
-    o->cpu_valid = st->stat_total > 0.0 && dt > 0.0 && di >= 0 && di <= dt;
-    if (o->cpu_valid) o->cpu_util = clip01((float)(1.0 - di / dt));
-    else o->cpu_util = 0.0f;
-    st->stat_total = total;
-    st->stat_idle = idle;
-
-    float ct = read_temp_zone("soc");
-    if (ct < 0) ct = read_temp_zone("cpu");
-    o->cpu_temp_valid = ct >= 0 && ct <= 200;
-    if (!o->cpu_temp_valid) ct = 45.0f;
-    float gt = read_temp_zone("gpu");
-    o->gpu_temp_valid = gt >= 0 && gt <= 200;
-    if (!o->gpu_temp_valid) gt = ct;
-    o->cpu_temp = ct;
-    o->gpu_temp = gt;
+    read_cpu_usage(f, st, o);
+    if (f) fclose(f);
+    read_temperatures("/sys/class/thermal", o);
     o->cpu_freq_ratio = read_cpu_freq_ratio();
     o->gpu_freq_ratio = read_gpu_freq_ratio();
     o->gpu_util = read_gpu_util();
@@ -761,6 +791,9 @@ static int state_save(const char *path, const State *st) {
     fprintf(f, "reward_ema %.9g\n", st->reward_ema);
     fprintf(f, "weight_drift %.9g\n", st->weight_drift);
     fprintf(f, "train_reason %s\n", st->train_reason);
+    for (int i = 0; i < MAX_CORES; ++i)
+        if (st->core_total[i] > 0)
+            fprintf(f, "core %d %.17g %.17g\n", i, st->core_total[i], st->core_idle[i]);
     if (fclose(f)) return -1;
     return replace_file(tmp, path);
 }
@@ -802,7 +835,15 @@ static int state_load(const char *path, State *st) {
         else if (!strcmp(key, "reward_ema")) fscanf(f, "%f", &st->reward_ema);
         else if (!strcmp(key, "weight_drift")) fscanf(f, "%f", &st->weight_drift);
         else if (!strcmp(key, "train_reason")) fscanf(f, "%23s", st->train_reason);
-        else if (!strcmp(key, "last_x")) {
+        else if (!strcmp(key, "core")) {
+            int i;
+            double total, idle;
+            if (fscanf(f, "%d %lf %lf", &i, &total, &idle) != 3) break;
+            if (i >= 0 && i < MAX_CORES && idle >= 0 && idle <= total && isfinite(total)) {
+                st->core_total[i] = total;
+                st->core_idle[i] = idle;
+            }
+        } else if (!strcmp(key, "last_x")) {
             for (int i = 0; i < FEAT_DIM; i++) fscanf(f, "%f", &st->last_x[i]);
         } else break;
     }

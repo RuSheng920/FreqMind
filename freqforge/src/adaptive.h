@@ -147,6 +147,17 @@ static int bound_cap(int value, int prev, int lo, int hi, int limit) {
     return value > hi ? hi : value;
 }
 
+/* At saturation util * cap is only a lower bound. Probe higher while
+ * saturated, then keep a little headroom without chasing the last grid point. */
+static int load_feedback(int target, int prev, float util, int pressure) {
+    int floor = (int)roundf(util * prev / .96f);
+    if (util >= .98f) floor = prev + (prev < 70 ? 25 : 10);
+    else if (util >= .90f && floor < prev) floor = prev;
+    /* Avoid alternating between adjacent actions at a stable load. */
+    if (pressure < 15 && util >= .80f && util <= .90f && target > prev) return prev;
+    return target < floor ? floor : target;
+}
+
 static int adaptive_action(const Cfg *cfg, State *st, const Net *net, const Obs *o,
                            DeviceContext c, const Profile *p, int switched,
                            int idx, int *out, int *cpu, int *gpu) {
@@ -160,13 +171,30 @@ static int adaptive_action(const Cfg *cfg, State *st, const Net *net, const Obs 
                       p ? p->cpu : 0, c.cpu_pressure, c, switched);
     int gc = fine_cap(*gpu, pg, o->gpu_valid, o->gpu_util, p ? p->gpu_count : 0,
                       p ? p->gpu : 0, -1, c, switched);
+    if (!switched && o->cpu_temp_valid && temp < cfg->temp_soft - 5 &&
+        !context_busy(c) && !low_battery(c) && c.io_pressure < 10 && c.mem_pressure < 10) {
+        if (o->cpu_valid) {
+            cc = load_feedback(cc, pc, o->cpu_util, c.cpu_pressure);
+            /* A single busy core can look idle in the all-CPU average.
+             * Leave the network input and the demand profile unchanged. */
+            if (o->busiest_core >= .95f && cc < 60) cc = 60;
+            else if (o->busiest_core >= .80f && cc < pc && cc < 60)
+                cc = pc < 60 ? pc : 60;
+        }
+        if (o->gpu_valid) gc = load_feedback(gc, pg, o->gpu_util, -1);
+    }
+    /* A fine-tuned cap may lie between grid points. Do not round it away
+     * on a missing sample. Thermal bounds still take precedence. */
+    if (!o->cpu_valid) cc = pc;
+    if (!o->gpu_valid) gc = pg;
     st->prev_cpu = *cpu = bound_cap(cc, pc, net->cpu_levels[0],
         soft ? cfg->soft_cpu : net->cpu_levels[net->n_cpu - 1], cfg->max_switch);
     st->prev_gpu = *gpu = bound_cap(gc, pg, net->gpu_levels[0],
         soft ? cfg->soft_gpu : net->gpu_levels[net->n_gpu - 1], cfg->max_switch);
     *out = encode_action(net, *cpu, *gpu);
     return !switched && !soft && !context_busy(c) && c.cpu_pressure < 15 &&
-           o->cpu_valid && o->gpu_valid && o->cpu_util < 0.25f && o->gpu_util < 0.2f &&
+           o->cpu_valid && o->gpu_valid && o->busiest_core < .80f &&
+           o->cpu_util < 0.25f && o->gpu_util < 0.2f &&
            (low_battery(c) || (p && p->cpu_count >= 4 && p->gpu_count >= 4 &&
                                p->cpu < 15 && p->gpu < 12));
 }

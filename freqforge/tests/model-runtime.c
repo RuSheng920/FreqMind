@@ -65,6 +65,37 @@ static void test_adaptive(const Net *net, Cfg cfg, const char *snapshot) {
     }
 }
 
+static void test_load_guards(const Net *net, Cfg cfg) {
+    DeviceContext ctx = {80, 300, 0, 0, 0, 0};
+    Obs obs = {.cpu_valid=1, .gpu_valid=1, .cpu_temp_valid=1, .gpu_temp_valid=1,
+               .cpu_util=1, .gpu_util=1, .busiest_core=1, .cpu_temp=52, .gpu_temp=52};
+    int idx = encode_action(net, 45, 50), out, cpu, gpu;
+    State st;
+    for (int i = 0; i < 8; ++i) {
+        state_defaults(&st);
+        st.prev_cpu = st.prev_gpu = 50;
+        DeviceContext c = ctx;
+        Obs o = obs;
+        if (i == 1) c.battery_pct = 10;
+        if (i == 2) c.io_pressure = 10;
+        if (i == 3) c.mem_pressure = 10;
+        if (i == 4) c.battery_temp_decic = 420;
+        if (i == 5) o.cpu_temp_valid = 0;
+        if (i == 6) o.gpu_temp = 75;
+        adaptive_action(&cfg, &st, net, &o, c, NULL, i == 7, idx, &out, &cpu, &gpu);
+        if (!i) assert(cpu == 75 && gpu == 75);
+        else assert(cpu <= 45 && gpu <= 50);
+    }
+    st.prev_cpu = 71;
+    st.prev_gpu = 86;
+    obs.cpu_valid = obs.gpu_valid = 0;
+    adaptive_action(&cfg, &st, net, &obs, ctx, NULL, 0, idx, &out, &cpu, &gpu);
+    assert(cpu == 71 && gpu == 86);
+    obs.gpu_temp = 81;
+    adaptive_action(&cfg, &st, net, &obs, ctx, NULL, 0, idx, &out, &cpu, &gpu);
+    assert(cpu == 71 && gpu <= 70);
+}
+
 static void test_experience(Net *net, Net *target, Cfg cfg) {
     FILE *f = tmpfile();
     assert(f);
@@ -166,6 +197,7 @@ int main(int argc, char **argv) {
     cfg_defaults(&cfg);
     if (parse_policy(paths.ai_policy, NULL, &net, &target, &cfg)) return 1;
     test_experience(&net, &target, cfg);
+    test_load_guards(&net, cfg);
     int rc = load_step(&net, cfg);
     test_adaptive(&net, cfg, argc == 4 ? argv[3] : NULL);
     if (!rc && argc == 4) {

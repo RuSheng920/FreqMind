@@ -27,6 +27,9 @@ class OnlineTraining(unittest.TestCase):
         for key in ("FREQFORGE_NEW_SESSION", "FREQFORGE_APP", "FREQFORGE_HINTS", "FREQFORGE_DEBUG"):
             env.pop(key, None)
         env["FM_TEST_OBS"] = obs
+        env.pop("FM_TEST_SENSORS", None)
+        if (self.root / "sensors").is_dir():
+            env["FM_TEST_SENSORS"] = str(self.root / "sensors")
         env.pop("FM_TEST_BUSY", None)
         if busy:
             env["FM_TEST_BUSY"] = "1"
@@ -191,6 +194,55 @@ class OnlineTraining(unittest.TestCase):
         self.assertEqual(self.command("step", obs="-1,-1,93").strip(), "30 30")
         self.status(2, 0, 0)
         self.assertFalse(self.replay.exists())
+
+    def test_core_deltas_and_hottest_zone(self):
+        root = self.root / "sensors"
+        root.mkdir()
+        for i, (kind, temp) in enumerate([("soc", 48000), ("CPU0", 49000), ("cpu7", 51000),
+                                          ("gpu0", 47), ("gpu1", 52000), ("battery_soc", 99)]):
+            zone = root / f"thermal_zone{i}"
+            zone.mkdir()
+            (zone / "type").write_text(f"{kind}\n")
+            (zone / "temp").write_text(f"{temp}\n")
+
+        def sample(i, present=True):
+            # One of eight CPUs is busy. Guest ticks are included in user ticks.
+            rows = f"cpu  {100*i} 0 0 {700*i} 0 0 0 0 {100*i} 0\n"
+            if present:
+                rows += f"cpu7 {100*i} 0 0 0 0 0 0 0 {100*i} 0\n"
+            (root / "stat").write_text(rows)
+            cpu, gpu, delay, *fields = self.command(
+                "step", obs="0,5,45", hints=True, debug="1", train=False).split()
+            return int(cpu), int(gpu), int(delay), dict(item.split("=") for item in fields)
+
+        self.assertEqual(sample(1)[3]["cpu_util_pct"], "-1")
+        cpu, _, delay, fields = sample(2)
+        self.assertEqual(fields["cpu_util_pct"], "13")
+        self.assertEqual((fields["cpu_temp_decic"], fields["gpu_temp_decic"]), ("510", "520"))
+        self.assertLess(int(fields["raw_cpu"]), 60)
+        self.assertGreaterEqual(cpu, 60)
+        self.assertEqual(delay, 0)
+        sample(3, present=False)
+        cpu, _, _, fields = sample(4)
+        self.assertEqual(cpu, int(fields["raw_cpu"]))
+        (root / "thermal_zone2/temp").write_text("93000\n")
+        self.assertEqual(sample(5)[:2], (30, 30))
+        (root / "thermal_zone2/temp").write_text("invalid\n")
+        (root / "thermal_zone4/temp").write_text("92000\n")
+        self.assertEqual(sample(6)[:2], (30, 30))
+
+    def test_saturation_and_missing_utilization(self):
+        for _ in range(4):
+            self.command("step", train=False, obs="5,5,45")
+        caps = []
+        for _ in range(4):
+            caps.append(tuple(map(int, self.command("step", train=False, obs="100,100,50").split())))
+        self.assertGreaterEqual(min(caps[-1]), 90)
+        self.assertTrue(all(c <= nc and g <= ng for (c,g),(nc,ng) in zip(caps, caps[1:])))
+        self.assertEqual(self.command("step", obs="-1,-1,45").strip(), "%d %d" % caps[-1])
+        cpu, gpu = map(int, self.command("step", obs="100,100,80").split())
+        self.assertLessEqual(cpu, 75)
+        self.assertLessEqual(gpu, 70)
 
     def test_scene_profiles_and_decay(self):
         app = "com.example.mix"
