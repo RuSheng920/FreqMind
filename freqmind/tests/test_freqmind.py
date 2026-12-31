@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from freqmind.agent import DQNAgent
 from freqmind.config import Config, CPU_LEVELS, GPU_LEVELS, decode_action, encode_action, num_actions
 from freqmind.features import FEATURE_DIM, FEATURE_NAMES, build_features
-from freqmind.model import MLP, DuelingMLP, load_net
+from freqmind.model import DeepDuelingMLP, MLP, DuelingMLP, load_net, widen_net
 from freqmind.export import export_policy, net_from_policy, read_policy
 from freqmind.reward import observed_reward, observed_reward_components
 from freqmind.runtime import RewardTracker
@@ -215,6 +215,24 @@ class AgentTest(unittest.TestCase):
 
 
 class DuelingNetTest(unittest.TestCase):
+    def test_deep_dueling_forward_backward_and_export(self):
+        net = DeepDuelingMLP(FEATURE_DIM, (8, 12, 10), 30, seed=12)
+        x = np.random.default_rng(13).standard_normal((4, FEATURE_DIM)).astype(np.float32)
+        q, cache = net.forward(x)
+        self.assertEqual(q.shape, (4, 30))
+        grads = net.backward(cache, np.ones_like(q))
+        self.assertEqual(len(grads), len(net.params))
+        self.assertTrue(all(np.all(np.isfinite(g)) for g in grads))
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "deep-policy.txt")
+            info = export_policy(net, Config(), path)
+            self.assertEqual(info["deep"], True)
+            meta = read_policy(path)
+            self.assertEqual(meta["version"], "v2")
+            self.assertEqual(meta["layer_sizes"], [FEATURE_DIM, 8, 12, 10])
+            back, _ = net_from_policy(path)
+            np.testing.assert_allclose(back.forward(x)[0], q, rtol=1e-5, atol=1e-5)
+
     def test_forward_matches_dueling_formula(self):
         net = DuelingMLP(FEATURE_DIM, 16, 30, seed=3)
         x = np.random.default_rng(0).standard_normal(FEATURE_DIM).astype(np.float32)
@@ -248,6 +266,20 @@ class DuelingNetTest(unittest.TestCase):
             self.assertIsInstance(back, DuelingMLP)
             q2, _ = back.forward(x)
         self.assertLess(float(np.max(np.abs(q1 - q2))), 1e-5)
+
+    def test_widen_preserves_q_and_adds_capacity(self):
+        old = DuelingMLP(FEATURE_DIM, 48, 30, seed=5)
+        wide = widen_net(old, 64, seed=9)
+        x = np.random.default_rng(23).standard_normal((11, FEATURE_DIM)).astype(np.float32)
+        q_old, _ = old.forward(x)
+        q_wide, _ = wide.forward(x)
+        np.testing.assert_allclose(q_old, q_wide, rtol=2e-6, atol=2e-6)
+        self.assertEqual(sum(p.size for p in wide.params), 3231)
+        self.assertGreater(sum(p.size for p in wide.params), sum(p.size for p in old.params))
+        dq = np.zeros_like(q_wide)
+        dq[:, 3] = 1.0
+        wide.adam_step(wide.backward(wide.forward(x)[1], dq), lr=1e-3)
+        self.assertGreater(float(np.linalg.norm(wide.Wa[48:])), 0.0)
 
 
 class D3QNAgentTest(unittest.TestCase):

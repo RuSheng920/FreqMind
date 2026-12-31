@@ -13,7 +13,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from freqmind.artifacts import (ARTIFACTS, DEFAULT_MODEL_CARD, DEFAULT_POLICY_TXT,
-                                build_model_card, resolve_metrics_json,
+                                build_model_card, resolve_metrics_json, sha256_file,
                                 resolve_policy_npz, verify_model_card)
 from freqmind.config import Config
 from freqmind.export import export_policy
@@ -38,6 +38,15 @@ class DefaultArtifactTest(unittest.TestCase):
         self.assertTrue(DEFAULT_POLICY_TXT.endswith(os.path.join("freqforge", "ai", "policy.txt")))
         self.assertTrue(DEFAULT_MODEL_CARD.endswith(os.path.join("freqforge", "ai", "model.json")))
 
+    def test_default_binary_model_matches_card(self):
+        with open(DEFAULT_MODEL_CARD, "r", encoding="utf-8") as f:
+            card = json.load(f)
+        binary = os.path.join(os.path.dirname(DEFAULT_MODEL_CARD), "model.bin")
+        self.assertTrue(os.path.exists(binary))
+        self.assertEqual(card["binary_model"]["bytes"], os.path.getsize(binary))
+        self.assertEqual(card["binary_model"]["sha256"], sha256_file(binary))
+        self.assertGreaterEqual(card["binary_model"]["bytes"], 10 * 1024 * 1024)
+
 
 class ModelCardTest(unittest.TestCase):
     def setUp(self):
@@ -54,7 +63,8 @@ class ModelCardTest(unittest.TestCase):
         npz = resolve_policy_npz()
         card = build_model_card(npz, self.pol_txt, resolve_metrics_json(npz), self.card)
         self.assertEqual(card["schema"], "freqmind-model-card v1")
-        self.assertEqual(card["architecture"]["hidden"], 48)
+        self.assertEqual(card["architecture"]["hidden"], 1280)
+        self.assertEqual(card["architecture"]["hidden_layers"], [1280, 1280, 1280])
         self.assertEqual(card["architecture"]["n_actions"], 30)
         self.assertEqual(card["architecture"]["feature_dim"], 18)
         self.assertTrue(card["architecture"]["dueling"])

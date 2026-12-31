@@ -144,7 +144,7 @@
 <circle cx="902" cy="214" r="7" fill="url(#accentGrad)"/>
 <circle cx="902" cy="240" r="7" fill="url(#accentGrad)"/>
 <text x="804" y="272" text-anchor="middle" font-family="Consolas, monospace" font-size="12" fill="#64748B">18 输入</text>
-<text x="902" y="272" text-anchor="middle" font-family="Consolas, monospace" font-size="12" fill="#64748B">48 隐藏</text>
+<text x="902" y="272" text-anchor="middle" font-family="Consolas, monospace" font-size="12" fill="#64748B">64 隐藏</text>
 <text x="1014" y="272" text-anchor="middle" font-family="Consolas, monospace" font-size="12" fill="#64748B">Dueling 双头</text>
   </g>
 </svg>

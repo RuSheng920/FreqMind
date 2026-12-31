@@ -38,7 +38,7 @@ class Config:
     double_dqn: bool = True        # Double DQN：在线网选动作、目标网估值
 
     # ---- 模型 ----
-    hidden: int = 48
+    hidden: int = 64
     lr: float = 1e-3
     gamma: float = 0.35
     batch: int = 32

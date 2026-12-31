@@ -68,7 +68,7 @@ class FactoredTest(unittest.TestCase):
         card = json.loads(Path(DEFAULT_MODEL_CARD).read_text(encoding="utf-8"))
         self.assertEqual(card["source_npz"]["sha256"], sha256_file(path))
         self.assertEqual(card["policy_txt"]["sha256"], sha256_file(DEFAULT_POLICY_TXT))
-        self.assertEqual(sum(p.size for p in net.params), 2431)
+        self.assertEqual(sum(p.size for p in net.params), 3343391)
         self.assertEqual(meta["lr"], Config().device_lr)
         self.assertEqual(meta["w_lat"], Config().w_lat)
         for a, b in zip(net.params, load_net(path).params):

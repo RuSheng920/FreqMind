@@ -29,10 +29,12 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <stdint.h>
 #include "device_context.h"
 
 #define FEAT_DIM 18
-#define MAX_HIDDEN 128
+#define MAX_LAYERS 8
+#define MAX_HIDDEN 2048
 #define MAX_ACTIONS 64
 #define MAX_LEVELS 16
 #define MAX_CORES 16
@@ -40,8 +42,9 @@
 #define SCENES 4
 #define ARCHIVE_PER_SCENE 1024
 #define MIN_LEARN_EVERY 4  /* 只限制在线反传频率，推理仍逐轮执行 */
-#define NPARAM 6
-#define LIVE_MAGIC 0x464D4431 /* "FMD1" */
+#define NPARAM (2 * MAX_LAYERS + 4)
+#define LIVE_MAGIC 0x464D4432 /* "FMD2" */
+#define LIVE_HDR_INTS (6 + MAX_LAYERS + 1)
 
 typedef struct {
     float lr, gamma, eps;
@@ -66,7 +69,9 @@ static void cfg_defaults(Cfg *c) {
 }
 
 typedef struct {
-    int d_in, hidden, n_actions, dueling;
+    int d_in, n_layers, hidden, n_actions, dueling;
+    int layer[MAX_LAYERS + 1];
+    int head_base;
     int n_cpu, cpu_levels[MAX_LEVELS];
     int n_gpu, gpu_levels[MAX_LEVELS];
     float *w[NPARAM], *m[NPARAM], *v[NPARAM];
@@ -97,6 +102,8 @@ typedef struct {
     int invalid_samples, scene, explorations, rollbacks, policy_diff, policy_checks;
     float active_lr, active_eps, td_mae, reward_ema, weight_drift;
     char train_reason[24];
+    long long psi_ms, psi_total_us;
+    int cpu_stall_pct, cpu_avg10, cpu_temp_decic, gpu_temp_decic;
 } State;
 
 typedef struct {
@@ -116,6 +123,7 @@ typedef struct {
 typedef struct {
     char root[512];
     char ai_policy[600];
+    char ai_model[600];
     char state_dir[600];
     char live[700];
     char replay[700];
@@ -126,6 +134,7 @@ typedef struct {
 static void paths_init(Paths *p, const char *root) {
     snprintf(p->root, sizeof p->root, "%s", root);
     snprintf(p->ai_policy, sizeof p->ai_policy, "%s/ai/policy.txt", root);
+    snprintf(p->ai_model, sizeof p->ai_model, "%s/ai/model.bin", root);
     snprintf(p->state_dir, sizeof p->state_dir, "%s/state/ai", root);
     snprintf(p->live, sizeof p->live, "%s/live.bin", p->state_dir);
     snprintf(p->replay, sizeof p->replay, "%s/replay.bin", p->state_dir);
@@ -160,17 +169,27 @@ static void net_free(Net *n) {
     }
 }
 
-static int net_alloc(Net *net, int d_in, int hidden, int n_actions, int dueling, int optimizer) {
+static int net_alloc(Net *net, int d_in, const int *layers, int n_layers,
+                     int n_actions, int dueling, int optimizer) {
     memset(net, 0, sizeof *net);
-    net->d_in = d_in; net->hidden = hidden;
+    if (n_layers < 1 || n_layers > MAX_LAYERS || !layers || layers[0] != d_in ||
+        layers[n_layers] <= 0 || layers[n_layers] > MAX_HIDDEN || n_actions <= 0 ||
+        n_actions > MAX_ACTIONS) return -1;
+    net->d_in = d_in; net->n_layers = n_layers;
     net->n_actions = n_actions; net->dueling = dueling;
-    net->n[0] = d_in * hidden;
-    net->n[1] = hidden;
-    net->n[2] = hidden;
-    net->n[3] = 1;
-    net->n[4] = hidden * n_actions;
-    net->n[5] = n_actions;
-    for (int k = 0; k < NPARAM; k++) {
+    memcpy(net->layer, layers, sizeof(int) * (size_t)(n_layers + 1));
+    net->hidden = layers[n_layers];
+    net->head_base = 2 * n_layers;
+    for (int l = 0; l < n_layers; l++) {
+        int wi = 2 * l, bi = wi + 1;
+        net->n[wi] = layers[l] * layers[l + 1];
+        net->n[bi] = layers[l + 1];
+    }
+    net->n[net->head_base] = net->hidden;
+    net->n[net->head_base + 1] = 1;
+    net->n[net->head_base + 2] = net->hidden * n_actions;
+    net->n[net->head_base + 3] = n_actions;
+    for (int k = 0; k < net->head_base + 4; k++) {
         net->w[k] = (float *)calloc((size_t)net->n[k], sizeof(float));
         if (optimizer) {
             net->m[k] = (float *)calloc((size_t)net->n[k], sizeof(float));
@@ -182,17 +201,24 @@ static int net_alloc(Net *net, int d_in, int hidden, int n_actions, int dueling,
 }
 
 static void net_copy(Net *dst, const Net *src) {
-    for (int k = 0; k < NPARAM; k++)
+    for (int k = 0; k < src->head_base + 4; k++)
         memcpy(dst->w[k], src->w[k], (size_t)src->n[k] * sizeof(float));
 }
 
-static int param_index(const char *name) {
-    if (!strcmp(name, "W1")) return 0;
-    if (!strcmp(name, "b1")) return 1;
-    if (!strcmp(name, "Wv")) return 2;
-    if (!strcmp(name, "bv")) return 3;
-    if (!strcmp(name, "Wa") || !strcmp(name, "W2")) return 4;
-    if (!strcmp(name, "ba") || !strcmp(name, "b2")) return 5;
+static int param_index(const Net *net, const char *name) {
+    if (!strcmp(name, "Wv")) return net->head_base;
+    if (!strcmp(name, "bv")) return net->head_base + 1;
+    if (!strcmp(name, "Wa") || (!strcmp(name, "W2") && net->n_layers == 1)) return net->head_base + 2;
+    if (!strcmp(name, "ba") || (!strcmp(name, "b2") && net->n_layers == 1)) return net->head_base + 3;
+    if ((name[0] == 'W' || name[0] == 'b') && name[1] >= '0' && name[1] <= '9') {
+        char *end = NULL;
+        long layer = strtol(name + 1, &end, 10);
+        if (end && *end == '\0' && layer >= 0 && layer < net->n_layers)
+            return (int)(2 * layer + (name[0] == 'b'));
+    }
+    /* v1 used one-based W1/b1 for the input layer. */
+    if (net->n_layers == 1 && !strcmp(name, "W1")) return 0;
+    if (net->n_layers == 1 && !strcmp(name, "b1")) return 1;
     return -1;
 }
 
@@ -204,15 +230,22 @@ static int parse_policy(const char *path, const char *live, Net *net, Net *targe
     if (!f) return -2;
     char tok[128];
     if (fscanf(f, "%127s", tok) != 1 || strcmp(tok, "freqmind-policy") != 0) { fclose(f); return -2; }
-    if (fscanf(f, "%127s", tok) != 1 || strcmp(tok, "v1") != 0) { fclose(f); return -2; }
+    if (fscanf(f, "%127s", tok) != 1) { fclose(f); return -2; }
+    int v2 = !strcmp(tok, "v2");
+    if (!v2 && strcmp(tok, "v1")) { fclose(f); return -2; }
 
     int d_in = 0, hidden = 0, n_actions = 0, dueling = 1, allocated = 0;
+    int n_layers = 1, n_sizes = 0, layer_sizes[MAX_LAYERS + 1] = {0};
     int n_cpu = 0, n_gpu = 0, have_target = 0;
     int cpu_lv[MAX_LEVELS], gpu_lv[MAX_LEVELS];
 
     while (fscanf(f, "%127s", tok) == 1) {
         if (!strcmp(tok, "feature_dim")) { if (fscanf(f, "%d", &d_in) != 1) break; }
-        else if (!strcmp(tok, "hidden")) { if (fscanf(f, "%d", &hidden) != 1) break; }
+        else if (!strcmp(tok, "layers")) { if (fscanf(f, "%d", &n_layers) != 1) break; }
+        else if (!strcmp(tok, "layer_sizes")) {
+            if (fscanf(f, "%d", &n_sizes) != 1 || n_sizes < 2 || n_sizes > MAX_LAYERS + 1) { fclose(f); return -2; }
+            for (int i = 0; i < n_sizes; i++) if (fscanf(f, "%d", &layer_sizes[i]) != 1) { fclose(f); return -2; }
+        } else if (!strcmp(tok, "hidden")) { if (fscanf(f, "%d", &hidden) != 1) break; }
         else if (!strcmp(tok, "n_actions")) { if (fscanf(f, "%d", &n_actions) != 1) break; }
         else if (!strcmp(tok, "dueling")) { if (fscanf(f, "%d", &dueling) != 1) break; }
         else if (!strcmp(tok, "cpu_levels")) {
@@ -246,39 +279,44 @@ static int parse_policy(const char *path, const char *live, Net *net, Net *targe
         else if (!strcmp(tok, "learn_every")) { fscanf(f, "%d", &cfg->learn_every); }
         else if (!strcmp(tok, "replay_size")) { fscanf(f, "%d", &cfg->replay_size); }
         else {
-            /* 权重数组：可带 t/m/v 前缀 */
             const char *nm = tok;
             Net *dst = net;
-            int which = 0; /* 0=w 1=m 2=v */
+            int which = 0;
             if (nm[0] == 't') { dst = target; nm++; have_target = 1; }
             else if (nm[0] == 'm') { which = 1; nm++; }
             else if (nm[0] == 'v') { which = 2; nm++; }
-            int pi = param_index(nm);
-            if (pi < 0) { fclose(f); return -2; }
             if (!allocated) {
-                if (d_in <= 0 || hidden <= 0 || n_actions <= 0 || hidden > MAX_HIDDEN ||
-                    n_actions > MAX_ACTIONS || d_in != FEAT_DIM ||
-                    n_cpu * n_gpu != n_actions) { fclose(f); return -2; }
-                if (net_alloc(net, d_in, hidden, n_actions, dueling, 1) != 0) { fclose(f); return -3; }
-                if (net_alloc(target, d_in, hidden, n_actions, dueling, 0) != 0) { net_free(net); fclose(f); return -3; }
+                int layers[MAX_LAYERS + 1];
+                if (v2) {
+                    if (n_sizes != n_layers + 1 || n_layers < 1 || n_layers > MAX_LAYERS) { fclose(f); return -2; }
+                    memcpy(layers, layer_sizes, sizeof(int) * (size_t)n_sizes);
+                    d_in = layers[0]; hidden = layers[n_layers];
+                } else {
+                    layers[0] = d_in; layers[1] = hidden; n_layers = 1;
+                }
+                if (d_in <= 0 || hidden <= 0 || n_actions <= 0 || d_in != FEAT_DIM ||
+                    n_cpu * n_gpu != n_actions || net_alloc(net, d_in, layers, n_layers, n_actions, dueling, 1) != 0 ||
+                    net_alloc(target, d_in, layers, n_layers, n_actions, dueling, 0) != 0) {
+                    net_free(net); net_free(target); fclose(f); return -2;
+                }
                 allocated = 1;
                 if (live && n_cpu > 0 && n_gpu > 0 && load_live(live, net, target) == 0) {
                     have_target = 1;
                     break;
                 }
-                /* load_live can reject a snapshot after reading its moments. */
-                for (int k = 0; k < NPARAM; ++k) {
-                    memset(net->m[k], 0, net->n[k] * sizeof(float));
-                    memset(net->v[k], 0, net->n[k] * sizeof(float));
+                for (int k = 0; k < net->head_base + 4; ++k) {
+                    memset(net->m[k], 0, (size_t)net->n[k] * sizeof(float));
+                    memset(net->v[k], 0, (size_t)net->n[k] * sizeof(float));
                 }
             }
+            int pi = param_index(net, nm);
+            if (pi < 0 || pi >= net->head_base + 4) { fclose(f); return -2; }
             int cnt = 0;
-            if (fscanf(f, "%d", &cnt) != 1) { fclose(f); return -2; }
-            if (cnt != net->n[pi]) { fclose(f); return -2; }
+            if (fscanf(f, "%d", &cnt) != 1 || cnt != net->n[pi]) { fclose(f); return -2; }
             float *dstarr = which == 0 ? dst->w[pi] : (which == 1 ? net->m[pi] : net->v[pi]);
             for (int i = 0; i < cnt; i++) {
                 float val;
-                if (fscanf(f, "%f", &val) != 1) { fclose(f); return -2; }
+                if (fscanf(f, "%f", &val) != 1 || !isfinite(val)) { fclose(f); return -2; }
                 dstarr[i] = val;
             }
         }
@@ -286,11 +324,79 @@ static int parse_policy(const char *path, const char *live, Net *net, Net *targe
     fclose(f);
     if (!allocated) return -2;
     if (!have_target) net_copy(target, net);
-    if (n_cpu > 0) { net->n_cpu = n_cpu; memcpy(net->cpu_levels, cpu_lv, sizeof(int) * n_cpu); }
-    if (n_gpu > 0) { net->n_gpu = n_gpu; memcpy(net->gpu_levels, gpu_lv, sizeof(int) * n_gpu); }
-    if (target->n_cpu == 0) { target->n_cpu = net->n_cpu; memcpy(target->cpu_levels, net->cpu_levels, sizeof net->cpu_levels); }
-    if (target->n_gpu == 0) { target->n_gpu = net->n_gpu; memcpy(target->gpu_levels, net->gpu_levels, sizeof net->gpu_levels); }
+    if (n_cpu > 0) { net->n_cpu = n_cpu; memcpy(net->cpu_levels, cpu_lv, sizeof(int) * (size_t)n_cpu); }
+    if (n_gpu > 0) { net->n_gpu = n_gpu; memcpy(net->gpu_levels, gpu_lv, sizeof(int) * (size_t)n_gpu); }
+    target->n_cpu = net->n_cpu; memcpy(target->cpu_levels, net->cpu_levels, sizeof net->cpu_levels);
+    target->n_gpu = net->n_gpu; memcpy(target->gpu_levels, net->gpu_levels, sizeof net->gpu_levels);
     if (net->n_cpu <= 0 || net->n_gpu <= 0) return -2;
+    return 0;
+}
+
+static int read_exact(FILE *f, void *buf, size_t size) {
+    return fread(buf, 1, size, f) == size ? 0 : -1;
+}
+
+/* model.bin is an endian-stable FMP2 container emitted by export_binary(). */
+static int load_binary_policy(const char *path, const char *live, Net *net, Net *target, Cfg *cfg) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return -2;
+    char magic[8];
+    uint32_t version, d_in, n_layers, n_actions, dueling, n_cpu, n_gpu, layer_count;
+    int layers[MAX_LAYERS + 1], cpu_lv[MAX_LEVELS], gpu_lv[MAX_LEVELS];
+    if (read_exact(f, magic, sizeof magic) || memcmp(magic, "FMP2MOD\0", 8) ||
+        read_exact(f, &version, sizeof version) || version != 2 ||
+        read_exact(f, &d_in, sizeof d_in) || read_exact(f, &n_layers, sizeof n_layers) ||
+        read_exact(f, &n_actions, sizeof n_actions) || read_exact(f, &dueling, sizeof dueling) ||
+        read_exact(f, &n_cpu, sizeof n_cpu) || read_exact(f, &n_gpu, sizeof n_gpu) ||
+        read_exact(f, &layer_count, sizeof layer_count) || n_layers < 1 || n_layers > MAX_LAYERS ||
+        layer_count != n_layers + 1 || d_in != FEAT_DIM || n_actions > MAX_ACTIONS ||
+        n_cpu == 0 || n_cpu > MAX_LEVELS || n_gpu == 0 || n_gpu > MAX_LEVELS) {
+        fclose(f); return -2;
+    }
+    for (uint32_t i = 0; i < layer_count; i++) {
+        int32_t v;
+        if (read_exact(f, &v, sizeof v)) { fclose(f); return -2; }
+        layers[i] = (int)v;
+    }
+    for (uint32_t i = 0; i < n_cpu; i++) { int32_t v; if (read_exact(f, &v, sizeof v)) { fclose(f); return -2; } cpu_lv[i] = (int)v; }
+    for (uint32_t i = 0; i < n_gpu; i++) { int32_t v; if (read_exact(f, &v, sizeof v)) { fclose(f); return -2; } gpu_lv[i] = (int)v; }
+    if (read_exact(f, &cfg->lr, sizeof(float)) || read_exact(f, &cfg->gamma, sizeof(float)) ||
+        read_exact(f, &cfg->eps, sizeof(float)) || read_exact(f, &cfg->temp_soft, sizeof(float)) ||
+        read_exact(f, &cfg->temp_hard, sizeof(float))) { fclose(f); return -2; }
+    int32_t ints[7];
+    if (read_exact(f, ints, sizeof ints)) { fclose(f); return -2; }
+    cfg->batch = ints[0]; cfg->target_sync = ints[1]; cfg->soft_cpu = ints[2]; cfg->soft_gpu = ints[3];
+    cfg->min_cpu = ints[4]; cfg->min_gpu = ints[5]; cfg->max_switch = ints[6];
+    float weights[5];
+    if (read_exact(f, weights, sizeof weights)) { fclose(f); return -2; }
+    cfg->w_perf = weights[0]; cfg->w_energy = weights[1]; cfg->w_lat = weights[2];
+    cfg->w_thermal = weights[3]; cfg->w_switch = weights[4];
+    int32_t train[4];
+    if (read_exact(f, train, sizeof train) || train[3] != 2 * (int)n_layers + 4) { fclose(f); return -2; }
+    cfg->learn = train[0]; cfg->learn_every = train[1]; cfg->replay_size = train[2];
+    if (net_alloc(net, (int)d_in, layers, (int)n_layers, (int)n_actions, (int)dueling, 1) != 0 ||
+        net_alloc(target, (int)d_in, layers, (int)n_layers, (int)n_actions, (int)dueling, 0) != 0) {
+        net_free(net); net_free(target); fclose(f); return -3;
+    }
+    int count = net->head_base + 4;
+    for (int k = 0; k < count; k++) {
+        uint32_t size;
+        if (read_exact(f, &size, sizeof size) || size != (uint32_t)net->n[k] ||
+            read_exact(f, net->w[k], (size_t)net->n[k] * sizeof(float))) {
+            net_free(net); net_free(target); fclose(f); return -2;
+        }
+    }
+    fclose(f);
+    net->n_cpu = (int)n_cpu; memcpy(net->cpu_levels, cpu_lv, sizeof(int) * n_cpu);
+    net->n_gpu = (int)n_gpu; memcpy(net->gpu_levels, gpu_lv, sizeof(int) * n_gpu);
+    net_copy(target, net);
+    target->n_cpu = net->n_cpu; memcpy(target->cpu_levels, net->cpu_levels, sizeof net->cpu_levels);
+    target->n_gpu = net->n_gpu; memcpy(target->gpu_levels, net->gpu_levels, sizeof net->gpu_levels);
+    if (live && load_live(live, net, target) == 0) return 0;
+    for (int k = 0; k < count; k++) {
+        memset(net->m[k], 0, (size_t)net->n[k] * sizeof(float));
+        memset(net->v[k], 0, (size_t)net->n[k] * sizeof(float));
+    }
     return 0;
 }
 
@@ -309,12 +415,16 @@ static int save_live(const char *path, const Net *net, const Net *target) {
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return -1;
-    int hdr[6] = { LIVE_MAGIC, net->d_in, net->hidden, net->n_actions, net->dueling, net->adam_t };
-    if (fwrite(hdr, sizeof(int), 6, f) != 6) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) if (fwrite(net->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) if (fwrite(target->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) if (fwrite(net->m[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) if (fwrite(net->v[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    int hdr[LIVE_HDR_INTS] = {0};
+    hdr[0] = LIVE_MAGIC; hdr[1] = net->d_in; hdr[2] = net->n_layers;
+    hdr[3] = net->n_actions; hdr[4] = net->dueling; hdr[5] = net->adam_t;
+    for (int i = 0; i <= net->n_layers; i++) hdr[6 + i] = net->layer[i];
+    if (fwrite(hdr, sizeof(int), LIVE_HDR_INTS, f) != LIVE_HDR_INTS) { fclose(f); return -1; }
+    int count = net->head_base + 4;
+    for (int k = 0; k < count; k++) if (fwrite(net->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    for (int k = 0; k < count; k++) if (fwrite(target->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    for (int k = 0; k < count; k++) if (fwrite(net->m[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    for (int k = 0; k < count; k++) if (fwrite(net->v[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
     if (fclose(f)) return -1;
     return replace_file(tmp, path);
 }
@@ -322,21 +432,23 @@ static int save_live(const char *path, const Net *net, const Net *target) {
 static int load_live(const char *path, Net *net, Net *target) {
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
-    int hdr[6];
-    if (fread(hdr, sizeof(int), 6, f) != 6 || hdr[0] != LIVE_MAGIC) { fclose(f); return -1; }
-    if (hdr[1] != net->d_in || hdr[2] != net->hidden || hdr[3] != net->n_actions || hdr[4] != net->dueling) { fclose(f); return -1; }
+    int hdr[LIVE_HDR_INTS];
+    if (fread(hdr, sizeof(int), LIVE_HDR_INTS, f) != LIVE_HDR_INTS || hdr[0] != LIVE_MAGIC) { fclose(f); return -1; }
+    if (hdr[1] != net->d_in || hdr[2] != net->n_layers || hdr[3] != net->n_actions || hdr[4] != net->dueling) { fclose(f); return -1; }
+    for (int i = 0; i <= net->n_layers; i++) if (hdr[6 + i] != net->layer[i]) { fclose(f); return -1; }
     long bytes = sizeof hdr;
-    for (int k = 0; k < NPARAM; k++) bytes += 4 * net->n[k] * sizeof(float);
+    int count = net->head_base + 4;
+    for (int k = 0; k < count; k++) bytes += 4 * net->n[k] * sizeof(float);
     if (fseek(f, 0, SEEK_END) || ftell(f) != bytes || fseek(f, sizeof hdr, SEEK_SET)) {
         fclose(f);
         return -1;
     }
-    for (int k = 0; k < NPARAM; k++) if (fread(net->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) if (fread(target->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) if (fread(net->m[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) if (fread(net->v[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    for (int k = 0; k < count; k++) if (fread(net->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    for (int k = 0; k < count; k++) if (fread(target->w[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    for (int k = 0; k < count; k++) if (fread(net->m[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
+    for (int k = 0; k < count; k++) if (fread(net->v[k], sizeof(float), (size_t)net->n[k], f) != (size_t)net->n[k]) { fclose(f); return -1; }
     if (hdr[5] < 0 || hdr[5] > 1000000000) { fclose(f); return -1; }
-    for (int k = 0; k < NPARAM; k++) for (int i = 0; i < net->n[k]; ++i)
+    for (int k = 0; k < count; k++) for (int i = 0; i < net->n[k]; ++i)
         if (!(fabsf(net->w[k][i]) <= 100 && fabsf(target->w[k][i]) <= 100 &&
               fabsf(net->m[k][i]) <= 100 && net->v[k][i] >= 0 && net->v[k][i] <= 10000)) {
             fclose(f); return -1;
@@ -348,23 +460,32 @@ static int load_live(const char *path, Net *net, Net *target) {
 
 /* ---------------- 前向 / 反传 / 优化 ---------------- */
 
-/* 权重按行连续存储。按输入行累加，保持每个输出的求和顺序，跳过为零的输入。 */
+/* Forward pass. h stores the ReLU output of every hidden layer in fixed-size
+ * slots so the same implementation can serve inference and backprop. */
 static void forward_hidden(const Net *net, const float *x, float *h, float *q) {
-    int H = net->hidden, A = net->n_actions;
-    const float *W1 = net->w[0], *Wv = net->w[2], *Wa = net->w[4];
-    memcpy(h, net->w[1], H * sizeof(float));
-    for (int i = 0; i < net->d_in; i++) {
-        if (x[i] == 0.0f) continue;
-        const float *row = W1 + i * H;
-        for (int j = 0; j < H; j++) h[j] += x[i] * row[j];
+    const float *prev = x;
+    int prev_dim = net->d_in;
+    for (int l = 0; l < net->n_layers; l++) {
+        int cur_dim = net->layer[l + 1];
+        float *cur = h + (size_t)l * MAX_HIDDEN;
+        const float *W = net->w[2 * l], *b = net->w[2 * l + 1];
+        for (int j = 0; j < cur_dim; j++) {
+            float z = b[j];
+            for (int i = 0; i < prev_dim; i++) z += prev[i] * W[i * cur_dim + j];
+            cur[j] = z > 0.0f ? z : 0.0f;
+        }
+        prev = cur;
+        prev_dim = cur_dim;
     }
-    memcpy(q, net->w[5], A * sizeof(float));
-    float v = net->w[3][0];
+    int H = net->hidden, A = net->n_actions, hb = net->head_base;
+    const float *Wv = net->w[hb], *Wva = net->w[hb + 2];
+    memcpy(q, net->w[hb + 3], (size_t)A * sizeof(float));
+    float v = net->w[hb + 1][0];
     for (int j = 0; j < H; j++) {
-        if (h[j] <= 0.0f) { h[j] = 0.0f; continue; }
-        if (net->dueling) v += h[j] * Wv[j];
-        const float *row = Wa + j * A;
-        for (int a = 0; a < A; a++) q[a] += h[j] * row[a];
+        if (prev[j] <= 0.0f) continue;
+        if (net->dueling) v += prev[j] * Wv[j];
+        const float *row = Wva + (size_t)j * A;
+        for (int a = 0; a < A; a++) q[a] += prev[j] * row[a];
     }
     if (net->dueling) {
         float mean = 0.0f;
@@ -375,45 +496,59 @@ static void forward_hidden(const Net *net, const float *x, float *h, float *q) {
 }
 
 static void net_forward(const Net *net, const float *x, float *q) {
-    float h[MAX_HIDDEN];
+    float h[MAX_LAYERS * MAX_HIDDEN];
     forward_hidden(net, x, h, q);
 }
 
 static void backprop_sample(const Net *net, const float *x, int a, float y, int B, float **g) {
-    int H = net->hidden, A = net->n_actions;
-    float h[MAX_HIDDEN], q[MAX_ACTIONS], da[MAX_ACTIONS], dz[MAX_HIDDEN] = {0};
-    const float *Wv = net->w[2], *Wa = net->w[4];
+    int H = net->hidden, A = net->n_actions, hb = net->head_base;
+    float h[MAX_LAYERS * MAX_HIDDEN], delta[MAX_LAYERS * MAX_HIDDEN];
+    float q[MAX_ACTIONS], da[MAX_ACTIONS];
+    memset(delta, 0, sizeof delta);
     forward_hidden(net, x, h, q);
-    float gq = fmaxf(-1.f, fminf(1.f, q[a] - y)) / (float)B; /* Huber */
+    float gq = fmaxf(-1.f, fminf(1.f, q[a] - y)) / (float)B;
+    const float *last = h + (size_t)(net->n_layers - 1) * MAX_HIDDEN;
     if (net->dueling) {
-        g[3][0] += gq;
-        /* 每个动作的梯度只算一次。ReLU 未激活时对应的整行梯度为零。 */
+        g[hb + 1][0] += gq;
         for (int k = 0; k < A; k++) {
             da[k] = (k == a ? gq : 0.0f) - gq / (float)A;
-            g[5][k] += da[k];
+            g[hb + 3][k] += da[k];
         }
         for (int j = 0; j < H; j++) {
-            if (h[j] == 0.0f) continue;
-            g[2][j] += h[j] * gq;
-            float s = gq * Wv[j];
+            if (last[j] == 0.0f) continue;
+            g[hb][j] += last[j] * gq;
+            float s = gq * net->w[hb][j];
             for (int k = 0; k < A; k++) {
-                g[4][j * A + k] += h[j] * da[k];
-                s += da[k] * Wa[j * A + k];
+                g[hb + 2][j * A + k] += last[j] * da[k];
+                s += da[k] * net->w[hb + 2][j * A + k];
             }
-            dz[j] = s;
+            delta[(size_t)(net->n_layers - 1) * MAX_HIDDEN + j] = s;
         }
     } else {
-        g[5][a] += gq;
-        for (int j = 0; j < H; j++) {
-            if (h[j] == 0.0f) continue;
-            g[4][j * A + a] += h[j] * gq;
-            dz[j] = gq * Wa[j * A + a];
+        g[hb + 3][a] += gq;
+        for (int j = 0; j < H; j++) if (last[j] != 0.0f) {
+            g[hb + 2][j * A + a] += last[j] * gq;
+            delta[(size_t)(net->n_layers - 1) * MAX_HIDDEN + j] = gq * net->w[hb + 2][j * A + a];
         }
     }
-    for (int j = 0; j < H; j++) g[1][j] += dz[j];
-    for (int i = 0; i < net->d_in; i++) {
-        if (x[i] == 0.0f) continue;
-        for (int j = 0; j < H; j++) g[0][i * H + j] += x[i] * dz[j];
+    for (int l = net->n_layers - 1; l >= 0; l--) {
+        int cur_dim = net->layer[l + 1], prev_dim = net->layer[l];
+        float *dl = delta + (size_t)l * MAX_HIDDEN;
+        const float *prev = l == 0 ? x : h + (size_t)(l - 1) * MAX_HIDDEN;
+        float *gw = g[2 * l], *gb = g[2 * l + 1];
+        for (int j = 0; j < cur_dim; j++) {
+            gb[j] += dl[j];
+            for (int i = 0; i < prev_dim; i++) gw[i * cur_dim + j] += prev[i] * dl[j];
+        }
+        if (l > 0) {
+            float *up = delta + (size_t)(l - 1) * MAX_HIDDEN;
+            const float *W = net->w[2 * l];
+            for (int i = 0; i < prev_dim; i++) {
+                float sum = 0.0f;
+                for (int j = 0; j < cur_dim; j++) sum += dl[j] * W[i * cur_dim + j];
+                up[i] = h[(size_t)(l - 1) * MAX_HIDDEN + i] > 0.0f ? sum : 0.0f;
+            }
+        }
     }
 }
 
@@ -588,24 +723,35 @@ static int read_long_file(const char *path, long *out) {
 static void read_temperatures(const char *root, Obs *o) {
     DIR *d = opendir(root);
     struct dirent *e;
-    float ct = -1, gt = -1;
+    float ct = -1, gt = -1, passive_cpu = -1, passive_gpu = -1;
     while (d && (e = readdir(d))) {
         if (strncmp(e->d_name, "thermal_zone", 12) != 0) continue;
         char node[300], type[128];
         snprintf(node, sizeof node, "/%s/type", e->d_name);
         if (!dc_scalar(root, node, type, sizeof type)) continue;
         for (char *c = type; *c; c++) if (*c >= 'A' && *c <= 'Z') *c += 'a' - 'A';
+        if (strstr(type, "batt") || strstr(type, "trip") || !strcmp(type, "socd")) continue;
         int gpu = strstr(type, "gpu") != NULL;
-        if (!gpu && !strstr(type, "cpu") && !strstr(type, "soc")) continue;
-        if (strstr(type, "batt")) continue;
+        int cpu = strstr(type, "cpu") || strstr(type, "soc");
+        if (!gpu && !cpu) continue;
+        char mode[32];
+        snprintf(node, sizeof node, "/%s/mode", e->d_name);
+        int passive = dc_scalar(root, node, mode, sizeof mode) && !strcmp(mode, "disabled");
         snprintf(node, sizeof node, "/%s/temp", e->d_name);
         int v = dc_integer(root, node, 1, 200000);
-        if (v < 1 || (v > 200 && v <= 1000)) continue;
-        float t = v > 1000 ? v / 1000.f : (float)v;
-        if (gpu) gt = fmaxf(gt, t);
-        else ct = fmaxf(ct, t);
+        if (v < 1) continue;
+        float temp = v <= 200 ? (float)v : v <= 2000 ? v / 10.f : v / 1000.f;
+        if (passive) {
+            if (gpu) passive_gpu = fmaxf(passive_gpu, temp);
+            if (cpu) passive_cpu = fmaxf(passive_cpu, temp);
+        } else {
+            if (gpu) gt = fmaxf(gt, temp);
+            if (cpu) ct = fmaxf(ct, temp);
+        }
     }
     if (d) closedir(d);
+    if (ct < 0) ct = passive_cpu;
+    if (gt < 0) gt = passive_gpu;
     o->cpu_temp_valid = ct > 0;
     o->gpu_temp_valid = gt > 0;
     o->cpu_temp = o->cpu_temp_valid ? ct : 45.f;
@@ -683,6 +829,14 @@ static float read_cpu_freq_ratio(void) {
     return clip01((float)best_cur / (float)best_hw);
 }
 
+static int gpu_devfreq_name(const char *name) {
+    const char *suffix = strrchr(name, '.');
+    suffix = suffix ? suffix + 1 : name;
+    return !strcmp(suffix, "gpu") || !strcmp(suffix, "mali") ||
+           !strcmp(suffix, "kgsl-3d0") || !strcmp(suffix, "qcom,kgsl-3d0") ||
+           (!strncmp(name, "mali", 4) && name[4] && !name[4 + strspn(name + 4, "0123456789")]);
+}
+
 static float read_gpu_util(void) {
     long v;
     if (read_long_file("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage", &v) == 0 && v >= 0 && v <= 100)
@@ -699,7 +853,7 @@ static float read_gpu_util(void) {
     if (dir) {
         struct dirent *e;
         while ((e = readdir(dir))) {
-            if (!strstr(e->d_name, "gpu") && !strstr(e->d_name, "mali")) continue;
+            if (!gpu_devfreq_name(e->d_name)) continue;
             char path[320], line[80], *end;
             snprintf(path, sizeof path, "/sys/class/devfreq/%s/load", e->d_name);
             if (!dc_scalar("", path, line, sizeof line)) continue;
@@ -714,22 +868,64 @@ static float read_gpu_util(void) {
     return -1.0f;
 }
 
-static float read_gpu_freq_ratio(void) {
-    long clk = 0;
-    if (read_long_file("/sys/class/kgsl/kgsl-3d0/gpuclk", &clk) != 0) return 0.5f;
-    long maxf = 0;
-    FILE *f = fopen("/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies", "r");
-    if (f) {
-        long v;
-        while (fscanf(f, "%ld", &v) == 1) if (v > maxf) maxf = v;
-        fclose(f);
+static long gpu_peak_hz(const char *root, const char *node) {
+    FILE *table = dc_open(root, node);
+    if (!table) return 0;
+    long peak = 0, scale = 0;
+    char line[4096];
+    while (dc_line(table, line, sizeof line)) {
+        char *cursor = line;
+        for (;;) {
+            cursor += strspn(cursor, " ,\t");
+            if (!*cursor) break;
+            char *end;
+            errno = 0;
+            long value = strtol(cursor, &end, 10);
+            long factor = value <= 2000 ? 1000000L : 1L;
+            if (errno || *cursor < '0' || *cursor > '9' || value <= 0 ||
+                (factor == 1 && (value < 1000000 || value > 2000000000L)) ||
+                (scale && scale != factor)) {
+                fclose(table);
+                return 0;
+            }
+            scale = factor;
+            if (value * scale > peak) peak = value * scale;
+            cursor = end;
+        }
     }
-    if (maxf <= 0) {
-        long mhz = 0;
-        if (read_long_file("/sys/class/kgsl/kgsl-3d0/max_clock_mhz", &mhz) == 0 && mhz > 0) maxf = mhz * 1000000L;
+    int complete = feof(table) && !ferror(table);
+    fclose(table);
+    return complete ? peak : 0;
+}
+
+static float read_gpu_freq_ratio(const char *root) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/sys/class/kgsl/kgsl-3d0", root);
+    int current = dc_integer(path, "/gpuclk", 0, 2000000000);
+    if (current < 0) current = dc_integer(path, "/devfreq/cur_freq", 0, 2000000000);
+    if (current >= 0) {
+        long peak = gpu_peak_hz(path, "/gpu_available_frequencies");
+        if (!peak) peak = gpu_peak_hz(path, "/freq_table_mhz");
+        if (!peak) peak = gpu_peak_hz(path, "/devfreq/available_frequencies");
+        if (peak) return clip01((float)current / (float)peak);
     }
-    if (maxf <= 0) return 0.5f;
-    return clip01((float)clk / (float)maxf);
+    snprintf(path, sizeof path, "%s/sys/class/devfreq", root);
+    DIR *dir = opendir(path);
+    if (!dir) return .5f;
+    float ratio = .5f;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        if (!gpu_devfreq_name(entry->d_name)) continue;
+        snprintf(path, sizeof path, "%s/sys/class/devfreq/%s", root, entry->d_name);
+        current = dc_integer(path, "/cur_freq", 0, 2000000000);
+        if (current < 0) continue;
+        long peak = gpu_peak_hz(path, "/available_frequencies");
+        if (!peak) continue;
+        ratio = clip01((float)current / (float)peak);
+        break;
+    }
+    closedir(dir);
+    return ratio;
 }
 
 static float est_power_cpu(float cap, float util) {
@@ -761,7 +957,8 @@ static void sample_obs(State *st, Obs *o) {
             read_temperatures(root, o);
         }
         o->prev_cpu_pct = st->prev_cpu; o->prev_gpu_pct = st->prev_gpu;
-        o->cpu_freq_ratio = st->prev_cpu * .01f; o->gpu_freq_ratio = st->prev_gpu * .01f;
+        o->cpu_freq_ratio = st->prev_cpu * .01f;
+        o->gpu_freq_ratio = root ? read_gpu_freq_ratio(root) : st->prev_gpu * .01f;
         o->cpu_power = est_power_cpu(o->cpu_freq_ratio, o->cpu_util);
         o->gpu_power = est_power_gpu(o->gpu_freq_ratio, o->gpu_util);
         return;
@@ -772,7 +969,7 @@ static void sample_obs(State *st, Obs *o) {
     if (f) fclose(f);
     read_temperatures("/sys/class/thermal", o);
     o->cpu_freq_ratio = read_cpu_freq_ratio();
-    o->gpu_freq_ratio = read_gpu_freq_ratio();
+    o->gpu_freq_ratio = read_gpu_freq_ratio("");
     o->gpu_util = read_gpu_util();
     o->gpu_valid = o->gpu_util >= 0;
     if (!o->gpu_valid) o->gpu_util = 0;
@@ -791,6 +988,8 @@ static void state_defaults(State *st) {
     st->prev_cpu = 100; st->prev_gpu = 100;
     st->scene = -1;
     strcpy(st->train_reason, "session");
+    st->psi_total_us = -1;
+    st->cpu_stall_pct = st->cpu_avg10 = st->cpu_temp_decic = st->gpu_temp_decic = -1;
 }
 
 static int state_save(const char *path, const State *st) {
@@ -825,6 +1024,8 @@ static int state_save(const char *path, const State *st) {
     for (int i = 0; i < MAX_CORES; ++i)
         if (st->core_total[i] > 0)
             fprintf(f, "core %d %.17g %.17g\n", i, st->core_total[i], st->core_idle[i]);
+    fprintf(f, "cpu_psi %lld %lld %d %d\n", st->psi_ms, st->psi_total_us, st->cpu_stall_pct, st->cpu_avg10);
+    fprintf(f, "chip_temp %d %d\n", st->cpu_temp_decic, st->gpu_temp_decic);
     if (fclose(f)) return -1;
     return replace_file(tmp, path);
 }
@@ -866,6 +1067,12 @@ static int state_load(const char *path, State *st) {
         else if (!strcmp(key, "reward_ema")) fscanf(f, "%f", &st->reward_ema);
         else if (!strcmp(key, "weight_drift")) fscanf(f, "%f", &st->weight_drift);
         else if (!strcmp(key, "train_reason")) fscanf(f, "%23s", st->train_reason);
+        else if (!strcmp(key, "cpu_psi")) {
+            if (fscanf(f, "%lld %lld %d %d", &st->psi_ms, &st->psi_total_us,
+                       &st->cpu_stall_pct, &st->cpu_avg10) != 4) break;
+        } else if (!strcmp(key, "chip_temp")) {
+            if (fscanf(f, "%d %d", &st->cpu_temp_decic, &st->gpu_temp_decic) != 2) break;
+        }
         else if (!strcmp(key, "core")) {
             int i;
             double total, idle;
@@ -933,27 +1140,37 @@ static void learn_once(Net *net, Net *target, Cfg *cfg, const Replay *rep) {
     int B = cfg->batch;
     if (B > rep->count) B = rep->count;
     if (B <= 0) return;
-    float scratch[MAX_HIDDEN * (FEAT_DIM + 2 + MAX_ACTIONS) + 1 + MAX_ACTIONS];
+    size_t total = 0;
+    int count = net->head_base + 4;
+    for (int k = 0; k < count; k++) total += (size_t)net->n[k];
+    float *scratch = (float *)calloc(total ? total : 1, sizeof(float));
+    if (!scratch) return;
     float *g[NPARAM];
     size_t used = 0;
-    for (int k = 0; k < NPARAM; k++) {
+    for (int k = 0; k < count; k++) {
         g[k] = scratch + used;
         used += net->n[k];
     }
-    memset(scratch, 0, used * sizeof(float));
     for (int b = 0; b < B; b++) {
         const Trans *t = replay_at(rep, rep->count == B ? b : rand() % rep->count);
         float y = td_target(net, target, cfg, t);
         backprop_sample(net, t->x, t->a, y, B, g);
     }
     net_adam(net, cfg, g);
+    free(scratch);
 }
 
 /* ---------------- 主流程 ---------------- */
 
 static int load_everything(const Paths *p, Net *net, Net *target, Cfg *cfg) {
     cfg_defaults(cfg);
-    int rc = parse_policy(p->ai_policy, p->live, net, target, cfg);
+    int rc;
+    if (access(p->ai_model, F_OK) == 0) {
+        rc = load_binary_policy(p->ai_model, p->live, net, target, cfg);
+        if (rc != 0) rc = parse_policy(p->ai_policy, p->live, net, target, cfg);
+    } else {
+        rc = parse_policy(p->ai_policy, p->live, net, target, cfg);
+    }
     if (rc != 0) return rc;
     if (cfg->learn_every < MIN_LEARN_EVERY) cfg->learn_every = MIN_LEARN_EVERY;
     if (cfg->replay_size < 1) cfg->replay_size = 1;
@@ -1091,13 +1308,21 @@ static const char *thermal_level(const Cfg *cfg, const State *st, float temp, in
     return temp < 0 ? "unknown" : "normal";
 }
 
+static const char *device_root(void) {
+#ifdef FREQMIND_TEST_OBS
+    const char *fixture = getenv("FM_TEST_SENSORS");
+    if (fixture) return fixture;
+#endif
+    return "";
+}
+
 static int cmd_thermal(void) {
     Cfg cfg; cfg_defaults(&cfg);
     State st; state_defaults(&st);
     thermal_config(&cfg, &st, 0);
     Obs obs = {0};
     const char *root = "/sys/class/thermal";
-    int battery = dc_battery_temp("");
+    int battery = dc_battery_temp(device_root());
 #ifdef FREQMIND_TEST_OBS
     if (getenv("FM_TEST_SENSORS")) root = getenv("FM_TEST_SENSORS");
     if (getenv("FM_TEST_BATTERY")) battery = atoi(getenv("FM_TEST_BATTERY"));
@@ -1132,14 +1357,25 @@ static int cmd_step(const Paths *p) {
 
     Obs obs;
     sample_obs(&st, &obs);
-    DeviceContext ctx = device_context_read("");
+    DeviceContext ctx = device_context_read(device_root());
 #ifdef FREQMIND_TEST_OBS
     if (getenv("FM_TEST_OBS")) {
-        ctx = (DeviceContext){80, 300, 0, 0, 0, 0};
+        int battery = getenv("FM_TEST_SENSORS") ? ctx.battery_temp_decic : 300;
+        int pressure = getenv("FM_TEST_SENSORS") ? ctx.cpu_pressure : 0;
+        long long stall_us = getenv("FM_TEST_SENSORS") ? ctx.cpu_stall_us : -1;
+        ctx = (DeviceContext){80, battery, 0, 0, 0, pressure, stall_us};
         if (getenv("FM_TEST_BATTERY")) ctx.battery_temp_decic = atoi(getenv("FM_TEST_BATTERY"));
         if (getenv("FM_TEST_BUSY")) ctx.io_pressure = 25;
     }
 #endif
+    long long boot_ms = ctx.cpu_stall_us >= 0 ? dc_boot_ms(device_root()) : -1;
+    st.cpu_stall_pct = switched ? -1 : dc_stall_percent(st.psi_ms, st.psi_total_us, boot_ms, ctx.cpu_stall_us);
+    st.psi_ms = boot_ms;
+    st.psi_total_us = ctx.cpu_stall_us;
+    st.cpu_avg10 = ctx.cpu_pressure;
+    st.cpu_temp_decic = obs.cpu_temp_valid ? (int)lroundf(obs.cpu_temp * 10) : -1;
+    st.gpu_temp_decic = obs.gpu_temp_valid ? (int)lroundf(obs.gpu_temp * 10) : -1;
+    if (st.cpu_stall_pct > ctx.cpu_pressure) ctx.cpu_pressure = st.cpu_stall_pct;
     const char *level = thermal_level(&cfg, &st, measured_peak(&obs), ctx.battery_temp_decic);
     st.deferred = context_busy(&cfg, ctx);
     int valid = obs.cpu_valid && obs.gpu_valid && obs.cpu_temp_valid;
@@ -1238,10 +1474,9 @@ static int cmd_step(const Paths *p) {
                    " profile_samples=%d context_deferred=%d hot_streak=%d cooldown=%d",
                    obs.cpu_valid ? (int)lroundf(obs.cpu_util * 100) : -1,
                    obs.gpu_valid ? (int)lroundf(obs.gpu_util * 100) : -1,
-                   obs.cpu_temp_valid ? (int)lroundf(obs.cpu_temp * 10) : -1,
-                   obs.gpu_temp_valid ? (int)lroundf(obs.gpu_temp * 10) : -1,
+                   st.cpu_temp_decic, st.gpu_temp_decic,
                    ctx.battery_pct, ctx.battery_temp_decic, ctx.charging,
-                   ctx.mem_pressure, ctx.io_pressure, ctx.cpu_pressure,
+                   ctx.mem_pressure, ctx.io_pressure, st.cpu_avg10,
                    raw_cpu, raw_gpu, !!cfg.learn, st.train_samples, net.adam_t,
                    st.profile_samples, st.deferred, st.hot_streak, st.cooldown);
             printf(" scene=%d invalid_samples=%d explorations=%d rollbacks=%d lr_nano=%d eps_ppm=%d"
@@ -1268,6 +1503,14 @@ static int cmd_status(const Paths *p) {
     state_load(p->statef, &st);
     int rn = online_status(p, &st, &cfg);
     puts("thermal_supported=1");
+    const char *source;
+    int battery = dc_battery_read(device_root(), &source);
+    printf("battery_temp_source=%s\n", source);
+    if (battery != -1) printf("battery_temp_decic=%d\n", battery);
+    if (st.steps > 0) {
+        printf("last_cpu_temp_decic=%d\nlast_gpu_temp_decic=%d\n", st.cpu_temp_decic, st.gpu_temp_decic);
+        printf("last_cpu_stall_pct=%d\nlast_cpu_avg10=%d\n", st.cpu_stall_pct, st.cpu_avg10);
+    }
     printf("batch=%d\nreplay_capacity=%d\nlearn_every=%d\n", cfg.batch, cfg.replay_size, cfg.learn_every);
     printf("profile_samples=%d\nextra_delay=%d\ncontext_deferred=%d\n",
            st.profile_samples, st.extra_delay, st.deferred);

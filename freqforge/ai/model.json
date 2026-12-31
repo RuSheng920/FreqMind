@@ -1,26 +1,32 @@
 {
   "schema": "freqmind-model-card v1",
   "module": "freqforge",
-  "model_version": "v1.5",
-  "module_version": "v1.5",
-  "generated_at": "2026-12-31T13:08:15+0800",
+  "model_version": "v1.6",
+  "module_version": "v1.6",
+  "generated_at": "2026-12-31T22:08:35+0800",
   "source_npz": {
     "path": "../freqmind/artifacts/policy_d3qn_seed0.npz",
-    "bytes": 12522,
-    "sha256": "83f1bf39137a342c6407de14e706df9f1e09490786c7b922da97d4426c4f2091"
+    "bytes": 13377576,
+    "sha256": "dec3e91c24d9da7ed4cfe3fefd694f614cc6bd8317d97d7c182c1f3e80cde375"
   },
   "policy_txt": {
     "path": "ai/policy.txt",
-    "bytes": 26023,
-    "sha256": "a9ab627be4fc0819b81c6e70f9497b14317f3a975af15bace498cc294e6e390b"
+    "bytes": 6944185,
+    "sha256": "a98461ec8b963002c399534689ccb57c5b17141bcc1b245dd9a627b166f32919"
   },
   "architecture": {
     "type": "dueling_double_dqn",
     "feature_dim": 18,
-    "hidden": 48,
+    "hidden": 1280,
+    "hidden_layers": [
+      1280,
+      1280,
+      1280
+    ],
+    "layers": 3,
     "n_actions": 30,
     "dueling": true,
-    "params": 2431,
+    "params": 3343391,
     "cpu_levels": [
       30,
       45,
@@ -211,5 +217,11 @@
     "min_cpu_pct": 25,
     "min_gpu_pct": 25,
     "max_switch": 60
+  },
+  "binary_model": {
+    "path": "ai/model.bin",
+    "bytes": 13373788,
+    "sha256": "b834d5e43a887d58aa0ea6c352f9d5bad566cdf2a7821577d32545ac9abfdf27",
+    "dtype": "float32-le"
   }
 }

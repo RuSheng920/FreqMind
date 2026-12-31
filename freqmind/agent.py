@@ -6,7 +6,7 @@ import random
 from collections import deque
 import numpy as np
 
-from .model import MLP, DuelingMLP, make_net, load_net
+from .model import DeepDuelingMLP, MLP, DuelingMLP, make_net, load_net
 
 
 class DQNAgent:
@@ -96,7 +96,7 @@ class DQNAgent:
         ag = DQNAgent(cfg, d_in, n_actions)
         ag.q = load_net(path)
         ag.target = load_net(path)
-        ag.dueling = isinstance(ag.q, DuelingMLP)
+        ag.dueling = isinstance(ag.q, (DuelingMLP, DeepDuelingMLP))
         return ag
 
 

@@ -100,12 +100,14 @@ def build_model_card(npz_path: str, policy_txt: str, metrics_path: str | None,
     """由 npz + policy.txt + metrics 生成 ai/model.json，返回卡片字典。"""
     import numpy as np
     from .export import read_policy
-    from .model import DuelingMLP, load_net
+    from .model import DeepDuelingMLP, DuelingMLP, load_net
 
     net = load_net(npz_path)
-    dueling = isinstance(net, DuelingMLP)
+    dueling = isinstance(net, (DuelingMLP, DeepDuelingMLP))
+    deep = isinstance(net, DeepDuelingMLP)
     n_act = int(net.Wa.shape[1] if dueling else net.W2.shape[1])
-    hidden = int(net.W1.shape[1])
+    hidden = int(net.hidden_layers[-1] if deep else net.W1.shape[1])
+    hidden_layers = list(net.hidden_layers) if deep else [hidden]
     n_params = int(sum(np.asarray(p).size for p in net.params))
 
     meta = read_policy(policy_txt)
@@ -138,6 +140,8 @@ def build_model_card(npz_path: str, policy_txt: str, metrics_path: str | None,
             "type": "dueling_double_dqn" if dueling else "dqn",
             "feature_dim": int(meta["feature_dim"]),
             "hidden": hidden,
+            "hidden_layers": hidden_layers,
+            "layers": len(hidden_layers),
             "n_actions": n_act,
             "dueling": dueling,
             "params": n_params,
@@ -172,6 +176,12 @@ def build_model_card(npz_path: str, policy_txt: str, metrics_path: str | None,
             "max_switch": int(meta.get("max_switch", 60)),
         },
     }
+    binary_path = os.path.join(os.path.dirname(os.path.abspath(policy_txt)), "model.bin")
+    if os.path.exists(binary_path):
+        card["binary_model"] = {
+            "path": _rel(binary_path), "bytes": os.path.getsize(binary_path),
+            "sha256": sha256_file(binary_path), "dtype": "float32-le"
+        }
     tmp = out_path + ".tmp"
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
@@ -202,6 +212,16 @@ def verify_model_card(card_path: str, policy_txt: str) -> tuple[bool, str]:
     if int(arch.get("hidden", -1)) != int(meta["hidden"]) \
             or int(arch.get("n_actions", -1)) != int(meta["n_actions"]):
         return False, "模型卡架构与 policy.txt 不符"
+    if "layer_sizes" in meta and arch.get("hidden_layers") is not None \
+            and list(arch["hidden_layers"]) != list(meta["layer_sizes"][1:]):
+        return False, "模型卡隐藏层结构与 policy.txt 不符"
+    binary = card.get("binary_model")
+    if binary:
+        binary_path = os.path.join(os.path.dirname(os.path.abspath(policy_txt)), "model.bin")
+        if not os.path.exists(binary_path):
+            return False, "模型卡记录了 model.bin 但文件不存在"
+        if binary.get("sha256") != sha256_file(binary_path):
+            return False, "model.bin 与模型卡不一致"
     return True, "ok sha256=%s hidden=%s n_actions=%s" % (got, meta["hidden"], meta["n_actions"])
 
 

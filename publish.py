@@ -29,11 +29,12 @@ def digest(path):
 base = Path("freqforge")
 card = json.loads((base/"ai/model.json").read_text(encoding="utf-8"))
 if (card["model_version"] != tag or digest(base/"ai/policy.txt") != card["policy_txt"]["sha256"]
+        or digest(base/"ai/model.bin") != card.get("binary_model", {}).get("sha256")
         or digest(Path("freqmind/artifacts/policy_d3qn_seed0.npz")) != card["source_npz"]["sha256"]):
     sys.exit("Re-export the selected model with python -m freqmind.export")
 files = [dist/"FreqMind.zip"]
 with zipfile.ZipFile(files[0],"w",zipfile.ZIP_DEFLATED) as z:
-    for name in ["ai/policy.txt","ai/model.json","bin/freqmindd"]:
+    for name in ["ai/policy.txt","ai/model.json","ai/model.bin","bin/freqmindd"]:
         z.write(base/name,name)
 
 manifest = dist / "manifest.json"
