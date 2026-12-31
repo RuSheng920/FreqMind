@@ -13,6 +13,7 @@
     <img src="https://img.shields.io/badge/Runtime-C99%20%C2%B7%20ARM64%20musl-06b6d4?style=flat-square" alt="C99 ARM64">
     <img src="https://img.shields.io/badge/Agent-D3QN-8b5cf6?style=flat-square" alt="D3QN">
     <img src="https://img.shields.io/badge/Params-2%2C431-0ea5e9?style=flat-square" alt="2431 params">
+    <img src="https://img.shields.io/badge/License-PolyForm%20Strict%201.0.0-orange?style=flat-square" alt="License: PolyForm Strict 1.0.0">
   </p>
 
   <p>
@@ -246,6 +247,19 @@ python -m unittest freqmind.tests.test_factored.FactoredTest.test_export_matches
 
 > [!WARNING]
 > 全量测试中的已知例外：`freqmind/tests/test_factored.py` 的 `test_new_and_old_policy_grid` 硬编码读取未入库的历史文件 `freqmind/artifacts/policy_v170.npz`，在本仓库全新检出下会报文件缺失，其余用例均可单独点分运行通过。请勿为了跑通它把大文件随意拷入仓库。
+
+---
+
+## 📄 许可证
+
+本仓库采用 **[PolyForm Strict License 1.0.0](LICENSE)**（源码可见 / Source-Available，**非 OSI 定义的开源协议**）。适用范围包括全部原创 Python / C 源码、构建与发布脚本、模型权重与 `.npz` 检查点、`policy.txt`、模型卡 `model.json`、文档，以及正式发布的 `freqmindd`、`FreqMind.zip` 等二进制产物。
+
+- **允许**：个人及非商业目的下载、阅读、运行未修改的软件（含配合官方未修改 JieTune 模块刷入使用）；非商业原样分享未修改的仓库或官方 `FreqMind.zip`；将官方原版模型文件**作为未修改官方 JieTune 模块包（`JieTune_v*.zip` 等）的组成部分**原样随附转发。
+- **禁止（未经作者事先书面许可）**：修改代码或模型后制作衍生版本（含私自微调/重训练后发布修改版权重）、修改 `freqmindd` 或策略文件、将模型文件或程序拆出来单独分发、放进非官方魔改包二次分发、任何商业使用。
+- 通过模块自身配置接口修改运行参数不属于修改本软件。如需商业使用、二改或单独分发授权，请联系作者 [@RuSheng920](https://github.com/RuSheng920)。
+- NumPy、psutil、Python 等第三方依赖按各自原许可证授权，不受本许可证限制。
+
+> 本段中文说明仅供参考，正式条款以 [LICENSE](LICENSE) 中的英文文本为准。
 
 ---
 
